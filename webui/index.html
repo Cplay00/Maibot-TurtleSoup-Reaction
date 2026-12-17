@@ -1,0 +1,2281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>海龟汤管理</title>
+<!-- 样式契约：颜色/边框/圆角/字体一律来自宿主 .maibot-* 类与 var(--maibot-*) 令牌；
+     本页只写布局。主题切换由宿主重推样式自动跟随。禁止硬编码颜色（回归锁死）。
+     沙箱三坑（回归锁死）：无 allow-modals → 禁原生弹窗；无 allow-downloads → 导出走文本复制；
+     connect-src 'none' → 禁存储/网络类 API。并发：宿主双侧限 2，任何多路刷新一律逐个 await。 -->
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  /* 宿主 .maibot-button 是 inline-flex、.bar 是 flex——都会盖过 UA 的 [hidden] 规则；
+     必须 !important 兜底，否则 hidden 属性的元素照常可见（真机验收第 2 轮抓出 6 处） */
+  [hidden] { display: none !important; }
+  /* Round 5 全高外壳（layout=viewport）：宿主把 iframe 高度固定为视口，
+     页面 flex 纵向布局——header/tabs 固定、main 自己滚动填满剩余高度。
+     min-height:0 必须加（flex 子项默认 min-height:auto，不加出现双滚动条）。 */
+  html, body { height: 100%; }
+  body.maibot-page { margin: 0; display: flex; flex-direction: column; overflow: hidden; }
+  header, nav.tabs { flex: 0 0 auto; }
+  header { padding: 18px 24px 0; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  .head-badges { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+  nav.tabs { display: flex; gap: 4px; padding: 0 24px; border-bottom: 1px solid var(--maibot-border); }
+  nav.tabs button { border: 0; background: none; padding: 9px 16px; cursor: pointer; color: inherit;
+    font: inherit; border-bottom: 2px solid transparent; }
+  nav.tabs button.active { border-bottom-color: var(--maibot-primary); font-weight: 600; }
+  /* 标签面板互斥（Round 6 重写时曾丢失 → 四面板同时可见、整页堆叠，P0） */
+  section.tab { display: none; }
+  section.tab.active { display: block; }
+  main { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 18px 24px 40px; }
+  .maibot-card { margin-bottom: 14px; }
+  .maibot-card h2 { font-size: 15px; margin: 0; }
+  .maibot-card h3 { font-size: 14px; margin: 0; }
+  .card-sub { font-size: 12px; margin: 4px 0 0; }
+  textarea { width: 100%; min-height: 90px; resize: vertical; }
+  textarea.tall { min-height: 200px; font-family: var(--maibot-font-mono); }
+  textarea.preset { min-height: 140px; }
+  .row { display: flex; gap: 10px; align-items: flex-start; }
+  .row > input, .row > select, .row > textarea { flex: 1; min-width: 0; }
+  .row > button, .row > label { flex: 0 0 auto; }
+  .bar { display: flex; gap: 8px; margin: 10px 0; flex-wrap: wrap; align-items: center; }
+  .live-command { margin: 0 0 14px; padding: 12px 16px; line-height: 1.6; }
+  .live-command > div { flex: 1 1 420px; }
+  .live-command code { white-space: nowrap; font-family: var(--maibot-font-mono); }
+  #liveCommandStatus { font-size: 13px; margin-inline-start: 6px; }
+  @media (min-width: 901px) {
+    #tab-prompts .split.equal .col-side .list-scroll { max-height: 52vh; }
+  }
+  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 8px 14px; }
+  .kv label { padding-top: 6px; }
+  .split { display: flex; gap: 14px; align-items: flex-start; }
+  .col-side { width: 390px; flex: 0 0 390px; min-width: 0; }
+  .col-main { flex: 1; min-width: 0; }
+  @media (max-width: 900px) {
+    .split { flex-direction: column; }
+    .col-side { width: 100%; flex: none; }
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 10px; flex-wrap: wrap; }
+  .card-head .grow { flex: 1; min-width: 0; }
+  .card-head .head-text { min-width: 0; }
+  .list { display: flex; flex-direction: column; }
+  .list-scroll { max-height: 42vh; overflow-y: auto; }
+  .list-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; }
+  .list-row:hover { background: var(--maibot-soft); }
+  .list-row.selected { background: var(--maibot-soft); }
+  .list-row .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list-row .meta { flex: 0 0 auto; }
+  .mono { font-family: var(--maibot-font-mono); }
+  /* Round 9：不再自定义文字型按钮——统一用宿主 .maibot-button / -primary / -danger 三档 */
+  pre.log { max-height: 340px; overflow: auto; padding: 10px; white-space: pre-wrap;
+    font-family: var(--maibot-font-mono); }
+  .flash { position: fixed; right: 20px; bottom: 20px; padding: 10px 16px; max-width: 420px;
+    display: none; z-index: 9; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+  /* ── Round 23：函数标签（占位符）两行分组 + 点击复制 ──
+     颜色一律走宿主令牌（--maibot-primary / --maibot-soft / --maibot-border），
+     明暗主题自动跟随；未使用的标签是灰白底，已使用的高亮成该主题的主色。 */
+  .chip-group { margin: 8px 0 2px; }
+  .chip-group-label { font-size: 12px; color: var(--maibot-muted); margin-bottom: 4px; }
+  .chip-list { display: flex; gap: 6px; flex-wrap: wrap; }
+  /* 单个标签完整展示（不省略、不换行截断），长中文名可折行 */
+  .fn-chip {
+    display: inline-flex; align-items: baseline; gap: 6px;
+    padding: 3px 8px; border: 1px solid var(--maibot-border);
+    border-radius: var(--maibot-radius); background: var(--maibot-soft);
+    color: var(--maibot-foreground); cursor: pointer;
+    font-size: 12px; line-height: 1.5; user-select: none;
+    transition: filter .15s ease, border-color .15s ease;
+  }
+  .fn-chip:hover { filter: brightness(.95); }
+  .fn-chip .fn-token { font-family: var(--maibot-font-mono); opacity: .75; }
+  /* 已使用：该主题下的主色按钮 */
+  .fn-chip.used {
+    background: var(--maibot-primary); color: var(--maibot-primary-foreground);
+    border-color: var(--maibot-primary);
+  }
+  .fn-chip.used .fn-token { opacity: .85; }
+  .fn-chip.copied { border-color: var(--maibot-primary); }
+  /* 两套卡片的左右分栏等高：左侧列表独立滚动，高度与右侧编辑区一致 */
+  .split.equal { align-items: stretch; }
+  .split.equal .col-side { display: flex; flex-direction: column; min-height: 0; }
+  .split.equal .col-side .list-scroll { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+  .split.equal .col-main { display: flex; flex-direction: column; min-height: 0; }
+  @media (max-width: 900px) {
+    .split.equal .col-side .list-scroll { max-height: 32vh; }
+  }
+  .item-key { font-family: var(--maibot-font-mono); }
+  /* ── Round 6：SVG 图标（不用 emoji 当图标）── */
+  .ico { width: 14px; height: 14px; flex: 0 0 auto; fill: none; stroke: currentColor;
+    stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .ico.spin { animation: ico-spin 1s linear infinite; }
+  @keyframes ico-spin { to { transform: rotate(360deg); } }
+  /* 宿主已给 .maibot-button 设 gap:8px —— 图标不要再加外边距，否则间距翻倍成 14px */
+  /* Round 12：宿主采样的 danger 按钮沿用正文前景色（深色），红底上几乎看不清。
+     宿主契约里没有"危险色前景"令牌，按用户要求固定白字；红底白字在明暗两主题下都成立。
+     Round 13 修因（上一版写 .maibot-button.maibot-button-danger 为什么无效）：
+     宿主 SDK 把主题样式表 **append 到 document.body 末尾**（plugin-custom-page.ts 的
+     applyContext → document.body.append(themeStyle)），而宿主自己的
+     `.maibot-button.maibot-button-danger{… color:<正文色> …}` 与我们的选择器【同权重】，
+     同权重下后出现的赢 ⇒ 白字被宿主覆盖，实测红底黑字。
+     解法：用 body 前缀抬高权重（并保留 !important 兜底，宿主要是再加一层前缀也压得住）。
+     这条是页面唯一被允许的硬编码颜色（宿主缺 danger-foreground 令牌）。 */
+  body .maibot-button.maibot-button-danger { color: #fff !important; }
+  /* ── Round 6：参数悬停说明（纯 CSS 气泡；卡片不得设 overflow:hidden，否则会被裁）── */
+  .k[data-tip] { position: relative; cursor: help; }
+  .k[data-tip]:hover::after, .k[data-tip]:focus-within::after {
+    content: attr(data-tip); position: absolute; left: 0; top: calc(100% + 6px); z-index: 30;
+    width: max-content; max-width: 320px; white-space: normal;
+    background: var(--maibot-surface); color: var(--maibot-foreground);
+    border: 1px solid var(--maibot-border); border-radius: 6px; padding: 8px 10px;
+    font-size: 12px; line-height: 1.5; font-weight: 400;
+    box-shadow: 0 6px 20px rgba(0,0,0,.12);
+  }
+  .k .ico { width: 12px; height: 12px; vertical-align: -1px; margin-left: 2px; opacity: .6; }
+  /* ── Round 6：生成状态机 UI ── */
+  .gen-status { display: flex; align-items: center; gap: 6px; font-size: 12px; margin: 6px 0; }
+  .gen-preview { display: grid; grid-template-columns: 120px 1fr; gap: 4px 12px; font-size: 13px;
+    margin: 8px 0; }
+  .gen-preview .k2 { color: var(--maibot-muted); }
+  .gen-error { border: 1px solid var(--maibot-danger); color: var(--maibot-danger);
+    padding: 10px 12px; margin: 8px 0; font-size: 13px; }
+  details.raw-details summary { cursor: pointer; font-size: 12px; margin: 6px 0; }
+  details.raw-details pre { max-height: 200px; }
+  @keyframes pulse-once { 0% { transform: scale(1); } 50% { transform: scale(1.06); } 100% { transform: scale(1); } }
+  .pulse-once { animation: pulse-once .5s ease 1; }
+  .unsaved-badge { font-size: 11px; padding: 1px 8px; }
+</style>
+</head>
+<body class="maibot-page">
+<!-- Round 6：SVG 精灵（不用 emoji 当图标） -->
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M17 3l4 4L8 20l-5 1 1-5z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0l1 13h10l1-13"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.3 5.7M20 5v6h-6"/></symbol>
+  <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12l6 6L20 6"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5l5-5 5 5M4 20h16"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5l5 5 5-5M4 20h16"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><path d="M9 9a3 3 0 115 2.2c-.9.8-2 1.3-2 2.8M12 18h.01"/><circle cx="12" cy="12" r="9"/></symbol>
+  <symbol id="i-spinner" viewBox="0 0 24 24"><path d="M12 3a9 9 0 019 9"/><path d="M21 12a9 9 0 11-9-9"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+</svg>
+<header>
+  <h1>海龟汤管理</h1>
+  <div class="head-badges">
+    <span id="overview" style="display:contents"></span>
+    <span class="maibot-badge" id="genBadge" hidden></span>
+  </div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="bank" class="active">题库管理</button>
+    <button data-tab="prompts">提示词 / 输出词</button>
+    <button data-tab="api">API 设置</button>
+    <button data-tab="status">状态与日志</button>
+  </nav>
+</header>
+<main>
+  <!-- ────────── 卡片①：题册列表（常显）────────── -->
+  <section class="tab active" id="tab-bank">
+    <div class="maibot-card" data-card="folders">
+      <div class="card-head">
+        <div class="head-text">
+          <h2>题册列表</h2>
+          <div class="card-sub maibot-muted">一个题册＝一套世界观；题目都挂在题册里。</div>
+        </div>
+        <button class="maibot-button" id="btnOpenIO"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>导入 / 导出</button>
+        <button class="maibot-button maibot-button-primary" id="btnNewFolder"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新建题册</button>
+      </div>
+      <div class="bar">
+        <button class="maibot-button maibot-button-danger" id="btnBatchDeleteFolders" hidden><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>批量删除</button>
+      </div>
+      <div class="list list-scroll" id="folderList"></div>
+      <div id="folderEmpty" hidden style="padding:18px 8px; text-align:center">
+        <div class="maibot-muted" style="margin-bottom:10px">还没有题册。先建一本，再往里放题目。</div>
+        <div class="bar" style="justify-content:center">
+          <button class="maibot-button maibot-button-primary" id="btnEmptyNewFolder"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新建第一个题册</button>
+          <button class="maibot-button" id="btnEmptyImport"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg>导入题库</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ────────── 卡片②：本册题目（常显）────────── -->
+    <div class="maibot-card" data-card="puzzles">
+      <div class="card-head">
+        <div class="head-text">
+          <h2>本册题目 <span class="maibot-badge" id="puzzleFolderBadge" hidden></span></h2>
+          <div class="card-sub maibot-muted">点一行编辑；勾选后可批量删除。</div>
+        </div>
+        <button class="maibot-button" id="btnOpenGen"><svg class="ico" aria-hidden="true"><use href="#i-sparkles"/></svg>用 AI 生成</button>
+        <button class="maibot-button maibot-button-primary" id="btnPuzzleNew"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新建题目</button>
+      </div>
+      <div class="bar">
+        <button class="maibot-button maibot-button-danger" id="btnBatchDeletePuzzles" hidden><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>批量删除</button>
+      </div>
+      <div class="list list-scroll" id="puzzleList"></div>
+      <div id="puzzleEmpty" hidden style="padding:18px 8px; text-align:center">
+        <div class="maibot-muted" style="margin-bottom:10px">这册还没有题目。</div>
+        <div class="bar" style="justify-content:center">
+          <button class="maibot-button" id="btnEmptyNewPuzzle"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg>手动新建</button>
+          <button class="maibot-button maibot-button-primary" id="btnEmptyGen"><svg class="ico" aria-hidden="true"><use href="#i-sparkles"/></svg>用 AI 生成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ────────── 卡片③：编辑题册（操作触发）────────── -->
+    <div class="maibot-card" data-card="folderEdit" hidden>
+      <div class="card-head">
+        <div class="head-text grow">
+          <h2>编辑题册</h2>
+          <div class="card-sub maibot-muted">预设会喂给 AI，写详细些生成的题目更贴合设定。</div>
+        </div>
+        <button class="maibot-button" id="btnFolderClose" aria-label="收起编辑题册"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>收起</button>
+      </div>
+      <div class="kv">
+        <label class="k" data-tip="题册的名字，玩家在 %题册 列表里看到的就是它">题册标题<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="fTitle">
+        <label class="k" data-tip="预设背景与世界规则会整段喂给 AI 作为出题依据；只影响 AI 生成，不影响玩家看到的题面">预设背景与世界规则<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input preset" id="fPreset" placeholder="例：现代都市背景，但存在「怪力魔法」；玩家都是普通群友，不承认超自然现象……"></textarea>
+      </div>
+      <div class="bar">
+        <button class="maibot-button maibot-button-primary" id="btnFolderSave">保存题册</button>
+        <button class="maibot-button" id="btnFolderCancel">取消</button>
+        <span class="maibot-badge unsaved-badge" id="folderUnsaved" hidden>未保存</span>
+      </div>
+    </div>
+
+    <!-- ────────── 卡片④：用 AI 快速生成题目草稿（操作触发）────────── -->
+    <div class="maibot-card" data-card="gen" hidden>
+      <div class="card-head">
+        <div class="head-text grow">
+          <h2>用 AI 快速生成题目草稿</h2>
+          <div class="card-sub maibot-muted">把故事 / 新闻 / 段子贴进来，AI 会整理成一道完整海龟汤。</div>
+        </div>
+        <button class="maibot-button" id="btnGenClose" aria-label="收起生成卡片"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>收起</button>
+      </div>
+      <div class="maibot-muted" style="margin-bottom:6px">AI 会参考本册的预设背景与世界规则来出题。</div>
+      <textarea class="maibot-input tall" id="rawText" placeholder="粘贴故事 / 新闻 / 段子等原始材料…"></textarea>
+      <label style="display:flex;align-items:center;gap:6px;margin:6px 0;cursor:pointer"><input type="checkbox" id="genLiteral"> 原文即答案<span class="maibot-muted">——勾选后不重写汤底，直接把原始材料当答案</span></label>
+      <div class="bar">
+        <button class="maibot-button maibot-button-primary" id="btnGenPuzzle"></button>
+        <button class="maibot-button maibot-button-primary" id="btnDraftApply" hidden title="应用会覆盖「编辑题目」表单的当前内容"></button>
+        <span class="maibot-muted">单字段再生成（按当前汤底，直接替换该字段）：</span>
+        <button class="maibot-button" data-gen="title">标题</button>
+        <button class="maibot-button" data-gen="surface">汤面（真题目）</button>
+        <button class="maibot-button" data-gen="key_clues">关键线索</button>
+        <button class="maibot-button" data-gen="hints">提示</button>
+        <button class="maibot-button" data-gen="guidances">指引</button>
+      </div>
+      <div class="gen-status" id="genStatus" hidden></div>
+      <div id="genResultWrap" hidden>
+        <div class="gen-preview" id="genPreview"></div>
+        <details class="raw-details">
+          <summary>查看原始 JSON</summary>
+          <pre class="log maibot-inset" id="draftBox"></pre>
+        </details>
+      </div>
+      <div id="genErrorWrap" hidden>
+        <div class="gen-error" id="genErrorText"></div>
+        <details class="raw-details" id="genErrorLogDetails">
+          <summary>原始日志（仅供排查，不会发给玩家）</summary>
+          <pre class="log maibot-inset" id="genErrorLog"></pre>
+        </details>
+      </div>
+    </div>
+
+    <!-- ────────── 卡片⑤：编辑题目（操作触发）────────── -->
+    <div class="maibot-card" data-card="puzzleEdit" hidden>
+      <div class="card-head">
+        <div class="head-text grow">
+          <h2>编辑题目 <span class="maibot-badge unsaved-badge" id="puzzleUnsaved" hidden>未保存</span></h2>
+          <div class="card-sub maibot-muted">汤面写玩家看到的谜面，汤底写答案。<span class="maibot-muted" id="editingLabel"></span></div>
+        </div>
+        <button class="maibot-button maibot-button-primary" id="btnPuzzleReload" hidden><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>重新载入</button>
+        <button class="maibot-button" id="btnPuzzleEditClose" aria-label="收起编辑题目"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>收起</button>
+      </div>
+      <div class="kv">
+        <label class="k" data-tip="玩家可通过 %题目 查看标题，请避免剧透；推荐 6–12 字">标题<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="pTitle">
+        <label class="k" data-tip="汤面是玩家看到的谜面——只写现象与反差，别在这里写答案；推荐 60–150 字（3~5 句）">汤面（真题目）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input" id="pSurface"></textarea>
+        <label class="k" data-tip="剧情型=自由描述答案；选择型=给出选项与正确项">答案类型<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <select class="maibot-select" id="pType"><option value="story">剧情</option><option value="choice">选择</option></select>
+        <label class="k" data-tip="选择型必填，每行一个选项，至少 2 个；剧情型可留空" id="pOptionsLabel" hidden>选项（每行一个，≥2）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input" id="pOptions" hidden placeholder="A. 选项一&#10;B. 选项二"></textarea>
+        <label class="k" id="pCluesLabel" data-tip="推理的关键事实；玩家确认一条就推进一分进度；每条 12–30 字">关键线索（每行一条）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input" id="pClues"></textarea>
+        <label class="k" id="pHintsLabel" data-tip="不剧透的渐进提示；玩家用 %提示 主动索取，条数上限见「游戏」页配置；每条 10–25 字">提示（每行一句）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input" id="pHints"></textarea>
+        <label class="k" id="pGuidancesLabel" data-tip="推理方向（不含答案）；玩家用 %指引 索取，条数上限见「游戏」页配置；每条 10–25 字">指引（每行一句）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input" id="pGuidances"></textarea>
+        <label class="k" data-tip="真相本体。剧情型写完整故事；选择型写正确选项串；剧情型推荐 120–300 字">汤底（答案）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input" id="pAnswer"></textarea>
+        <label class="k" data-tip="填写 1 到关键线索总数之间的整数，留空则按比例自动计算">通关阈值（留空自动）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="pThreshold" type="number" min="1">
+      </div>
+      <div class="bar">
+        <button class="maibot-button maibot-button-primary" id="btnPuzzleSave">保存题目</button>
+        <button class="maibot-button maibot-button-danger" id="btnPuzzleDelete" hidden><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>删除该题目</button>
+      </div>
+    </div>
+
+    <!-- ────────── 卡片⑥：批量导入 / 导出（操作触发）────────── -->
+    <div class="maibot-card" data-card="io" hidden>
+      <div class="card-head">
+        <div class="head-text grow">
+          <h2>批量导入 / 导出</h2>
+          <div class="card-sub maibot-muted">粘贴 JSON 文本导入；导出为可复制的文本（包含题册预设与全部题目）。</div>
+        </div>
+        <button class="maibot-button" id="btnIOClose" aria-label="收起导入导出"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>收起</button>
+      </div>
+      <textarea class="maibot-input tall" id="importBox" placeholder='粘贴 {"folders":[…]} 结构的题库 JSON'></textarea>
+      <div class="bar">
+        <button class="maibot-button maibot-button-primary" id="btnImport"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg>导入（追加）</button>
+        <button class="maibot-button" id="btnExport"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>导出题库 JSON（文本，复制用）</button>
+      </div>
+      <textarea class="maibot-input tall" id="exportBox" readonly placeholder="点击「导出题库 JSON」后，内容会显示在这里并自动全选（Ctrl+C 复制存盘）"></textarea>
+    </div>
+  </section>
+
+  <!-- ────────── 标签 2：提示词 / 输出词 ────────── -->
+  <section class="tab" id="tab-prompts">
+    <div class="bar maibot-inset live-command">
+      <div>
+        <strong class="mono">%开汤 真随机</strong> <span id="liveCommandStatus" class="maibot-muted"></span>
+        <div>先发 <code>%题册 1</code> 选定主题，再发 <code>%开汤 真随机</code> 现场出题。通关后才收录。</div>
+      </div>
+      <button type="button" class="maibot-button" id="editLivePrompt" disabled>编辑出题提示词</button>
+      <button type="button" class="maibot-button" id="editLiveHelp" disabled>编辑指令提示</button>
+    </div>
+    <div class="maibot-card">
+      <div class="card-head">
+        <div class="head-text grow">
+          <h2>提示词库</h2>
+          <div class="card-sub maibot-muted">AI 生成题目与判定时使用的指令模板；改完记得保存。</div>
+        </div>
+        <span class="maibot-muted" id="promptsActiveHint"></span>
+        <input class="maibot-input" id="promptSearch" placeholder="搜索…" style="max-width:200px">
+      </div>
+      <div class="bar" id="promptPresetBar">
+        <label class="maibot-muted">预设：</label>
+        <select class="maibot-select" id="promptPreset" style="max-width:220px"></select>
+        <button class="maibot-button maibot-button-primary" id="btnPromptPresetActivate" disabled title="把当前查看的预设设为 AI 实际使用的版本">启用此预设</button>
+        <input class="maibot-input" id="newPromptPresetName" placeholder="新名称（新建或重命名用）" style="max-width:240px">
+        <button class="maibot-button" id="btnPromptPresetCreate"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新建预设</button>
+        <button class="maibot-button" id="btnPromptPresetRename" disabled title="把当前查看的预设改名（启用中的预设也可改，指针会跟着走）">重命名</button>
+        <button class="maibot-button maibot-button-danger" id="btnPromptPresetDelete" disabled title="启用中的预设不可删除">删除此预设</button>
+      </div>
+      <div class="split equal">
+        <div class="col-side">
+          <div class="list-scroll list" id="promptList"></div>
+        </div>
+        <div class="col-main">
+          <div class="card-head">
+            <h3 id="promptTitle"></h3>
+            <span class="maibot-muted item-key" id="promptKeyLabel"></span>
+          </div>
+          <!-- Round 23：两行函数标签（建议使用 / 其余可用），点击即复制 -->
+          <div class="chip-group">
+            <div class="chip-group-label">建议用于本提示词</div>
+            <div class="chip-list" id="promptChipsPrimary"></div>
+          </div>
+          <div class="chip-group">
+            <div class="chip-group-label">其余可用函数（点击复制）</div>
+            <div class="chip-list" id="promptChipsOthers"></div>
+          </div>
+          <div class="maibot-muted" id="promptDesc" style="margin-bottom:8px"></div>
+          <textarea class="maibot-input tall" id="promptEditor" spellcheck="false"></textarea>
+          <div class="bar">
+            <button class="maibot-button maibot-button-primary" id="btnPromptsSave" disabled>保存提示词（未修改）</button>
+            <button class="maibot-button" id="btnPromptResetKey">恢复该项默认</button>
+            <button class="maibot-button maibot-button-danger" id="btnPromptsResetAll">恢复全部默认</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="maibot-card">
+      <div class="card-head">
+        <div class="head-text grow">
+          <h2>人设输出词</h2>
+          <div class="card-sub maibot-muted">主持人在群里说的每一类话都在这里；分组＝不同人设。</div>
+        </div>
+        <span class="maibot-muted" id="personaActiveHint"></span>
+      </div>
+      <div class="bar">
+        <label class="maibot-muted">组：</label>
+        <select class="maibot-select" id="personaGroup" style="max-width:240px"></select>
+        <button class="maibot-button maibot-button-primary" id="btnPersonaGroupActivate" disabled title="把当前查看的组设为主持用组（写入插件配置，自动热更新）">启用此组</button>
+        <input class="maibot-input" id="newGroupName" placeholder="新名称（新建或重命名用）" style="max-width:240px">
+        <button class="maibot-button" id="btnPersonaNewGroup"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新建组</button>
+        <button class="maibot-button" id="btnPersonaGroupRename" disabled title="把当前查看的组改名（启用中的组也可改，指针会跟着走）">重命名</button>
+        <button class="maibot-button maibot-button-danger" id="btnPersonaGroupDelete" disabled title="启用中的组不可删除">删除此组</button>
+      </div>
+      <div class="split equal">
+        <div class="col-side">
+          <div class="list-scroll list" id="personaList"></div>
+        </div>
+        <div class="col-main">
+          <div class="card-head">
+            <h3 id="personaTitle"></h3>
+            <span class="maibot-muted item-key" id="personaKeyLabel"></span>
+          </div>
+          <!-- Round 23：两行函数标签（建议使用 / 其余可用），点击即复制 -->
+          <div class="chip-group">
+            <div class="chip-group-label">本条已使用的函数</div>
+            <div class="chip-list" id="personaChipsPrimary"></div>
+          </div>
+          <div class="chip-group">
+            <div class="chip-group-label">其余可用函数（点击复制）</div>
+            <div class="chip-list" id="personaChipsOthers"></div>
+          </div>
+          <div class="maibot-muted" id="personaDesc" style="margin-bottom:8px"></div>
+          <textarea class="maibot-input tall" id="personaEditor" spellcheck="false"></textarea>
+          <div class="bar">
+            <button class="maibot-button" id="btnPersonaSave" disabled>保存输出词（未修改）</button>
+            <button class="maibot-button" id="btnPersonaResetKey">恢复该项默认</button>
+            <button class="maibot-button maibot-button-danger" id="btnPersonaResetAll">恢复全部默认</button>
+          </div>
+        </div>
+      </div>
+      <div class="maibot-inset" id="fallbackBlock" style="padding:12px; margin-top:10px">
+        <div class="card-head"><h3>兜底文案</h3><span class="maibot-muted">fallbacks（独立于输出词组）</span></div>
+        <div id="fallbackList"></div>
+        <div class="bar"><button class="maibot-button" id="btnFallbackSave">保存兜底文案</button></div>
+      </div>
+    </div>
+
+    <div class="maibot-card" id="personaGenCard">
+      <div class="card-head">
+        <div class="head-text grow">
+          <h2>用 AI 生成人设输出词</h2>
+          <div class="card-sub maibot-muted">选一个 MaiBot 人设，AI 会按它的性格写好整套主持词。</div>
+        </div>
+      </div>
+      <div class="bar" id="hostPersonaBar">
+        <label class="maibot-muted">从 MaiBot 人设生成：</label>
+        <select class="maibot-select" id="hostProfile" style="max-width:260px"></select>
+        <span class="maibot-muted" id="hostPersonaHint"></span>
+      </div>
+      <div class="kv">
+        <label class="k" data-tip="生成的人设组叫什么名字；生成后在组下拉里选中它，点「启用此组」才会对外生效">人设名称<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="genPersonaName" placeholder="如：宝生玛格">
+        <label class="k" data-tip="性格、说话方式、口癖……写得越具体，AI 写出的语气越像">人设描述<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <textarea class="maibot-input" id="genPersonaDesc" placeholder="可手填，或从上方选择 MaiBot 人设自动带出"></textarea>
+      </div>
+      <div class="bar">
+        <button class="maibot-button maibot-button-primary" id="btnPersonaGen"></button>
+        <button class="maibot-button maibot-button-primary" id="btnPersonaDraftApply" hidden title="应用会把同名键覆盖进当前选中的输出词组"></button>
+      </div>
+      <div class="gen-status" id="personaGenStatus" hidden></div>
+      <div id="personaGenErrorWrap" hidden>
+        <div class="gen-error" id="personaGenErrorText"></div>
+        <details class="raw-details" id="personaGenErrorLogDetails">
+          <summary>原始日志（仅供排查，不会发给玩家）</summary>
+          <pre class="log maibot-inset" id="personaGenErrorLog"></pre>
+        </details>
+      </div>
+      <div id="personaGenResultWrap" hidden>
+        <div class="gen-preview" id="personaGenPreview"></div>
+        <details class="raw-details">
+          <summary>查看原始 JSON</summary>
+          <pre class="log maibot-inset" id="personaDraftBox"></pre>
+        </details>
+        <div class="bar"><span class="maibot-muted" id="personaDraftHint"></span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ────────── 标签 3：API 设置 ────────── -->
+  <section class="tab" id="tab-api">
+    <div class="maibot-card">
+      <div class="card-head"><h2>判定模型</h2></div>
+      <p class="maibot-muted">默认使用 MaiBot 的模型任务。仅使用 Jev 时需要下方的接口地址、密钥和决策模型。判定会将玩家提问和题目信息交给所选服务。</p>
+      <div class="kv">
+        <label class="k" data-tip="MaiBot 使用下方的模型任务，Jev 使用单独配置的系统一 API">决策提供方<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <select class="maibot-select" id="dProvider"><option value="maibot_llm">MaiBot 宿主模型</option><option value="jev">Jev（系统一 API）</option></select>
+        <label class="k" data-tip="仅填写可信服务的 HTTPS 地址，必须以 /v1 结尾">Jev 接口地址<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dBaseUrl" placeholder="https://example.com/v1">
+        <label class="k" data-tip="长期保存写入本机 config.toml。更换接口地址时必须重新填写密钥。">Jev 接口密钥<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dApiKey" type="password" autocomplete="new-password" placeholder="留空保留已有密钥">
+        <label class="k" data-tip="判定用的模型 id，一般不用改">决策模型<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dModel">
+        <label class="k" data-tip="超过这个时间判定失败，玩家会收到「口误」反应">判定超时 (ms)<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dTimeout" type="number">
+        <label class="k" data-tip="Jev 代理地址不会回显。留空保留现有设置，填 direct 恢复直连。">出站代理<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dProxy" type="password" autocomplete="new-password" placeholder="http:// 或 socks5://">
+        <label class="k" data-tip="模型对线索的把握达到该值即确认；越高越严格">线索确认阈值<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dConfirm" type="number" step="0.05" min="0" max="1">
+        <label class="k" data-tip="判定置信低于该值时不贴表情、改回「口误」；0 = 关闭。越高越少答错、但越多回口误">判定最低置信<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dMinConf" type="number" step="0.05" min="0" max="1">
+        <label class="k" data-tip="仅 jev 模式生效：置信 ≤ 阈值时自动用下方「文本生成模型」再判一次，以 LLM 结论为准">低置信自动升级 LLM<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <select class="maibot-select" id="dEscalate"><option value="1">开启（推荐）</option><option value="0">关闭</option></select>
+        <label class="k" data-tip="首判后再请模型以第三方视角复核一次，不一致时改判；实测准确率 58%→62%，代价每条多一次请求">判定自复核<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <select class="maibot-select" id="dSelfReview"><option value="1">开启（推荐）</option><option value="0">关闭</option></select>
+        <label class="k" data-tip="适用于 MaiBot 主判和低置信升级，Jev 接口始终收到汤底。线索仍会发送给模型。">MaiBot 判定附带答案<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <select class="maibot-select" id="dTruth"><option value="include">include（附带，更准）</option><option value="exclude">exclude（不附带，更安全）</option></select>
+        <label class="k" data-tip="开启后「LLM 判定」不再跟随文本生成模型，改用下面两项；两项都留空仍回落文本生成">判定用独立模型<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <select class="maibot-select" id="dJudgeOverride"><option value="0">关闭（跟随文本生成）</option><option value="1">开启（单独指定）</option></select>
+        <label class="k" data-tip="仅上面开关开启时生效；留空回落文本生成的任务名">判定任务名（可空）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dJudgeTask" placeholder="留空 = 跟随文本生成任务名">
+        <label class="k" data-tip="仅上面开关开启时生效；非空时优先于任务名，留空回落文本生成的模型">判定指定模型（可空）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dJudgeModel" placeholder="留空 = 跟随文本生成模型">
+        <label class="k" data-tip="上面配置合并后判定实际使用的模型，只读">判定实际使用<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="dJudgeEffective" readonly>
+      </div>
+    </div>
+    <div class="maibot-card">
+      <div class="card-head"><h2>文本生成模型</h2></div>
+      <div class="kv">
+        <label class="k" data-tip="宿主内置的任务名（utils 等）；没填指定模型时用它">任务名<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="lTask">
+        <label class="k" data-tip="直接指定某个模型，优先于任务名">指定模型（可空）<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="lModel">
+        <label class="k" data-tip="留空=不传该参数，由模型默认值决定；数值越低越稳定">采样温度<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="lTemp" type="number" step="0.05">
+        <label class="k" data-tip="单次生成的内容长度上限；整题草稿建议 2048 起">最大 token<svg class="ico" aria-hidden="true"><use href="#i-help"/></svg></label>
+        <input class="maibot-input" id="lTokens" type="number">
+      </div>
+    </div>
+    <div class="bar">
+      <button class="maibot-button maibot-button-primary" id="btnApiSave">保存（长期生效）</button>
+      <button class="maibot-button" id="btnApiCheck">配置自检（零计费）</button>
+      <span class="maibot-muted">写入 config.toml 并保留注释；插件会自动热更新（数秒内生效）</span>
+    </div>
+    <pre class="log maibot-inset" id="apiCheckOut"></pre>
+  </section>
+
+  <!-- ────────── 标签 4：状态与日志 ────────── -->
+  <section class="tab" id="tab-status">
+    <div class="maibot-card">
+      <div class="card-head"><h2>运行状态</h2></div>
+      <div class="head-badges" id="runtimeBadges"></div>
+    </div>
+    <div class="maibot-card">
+      <div class="card-head"><h2>群状态</h2>
+        <button class="maibot-button" id="btnRefreshGroups">刷新</button>
+      </div>
+      <table class="maibot-table" id="groupTable"><thead><tr><th>群号</th><th>题册</th><th>状态</th><th>题目</th><th>进度</th><th style="width:110px">操作</th></tr></thead><tbody></tbody></table>
+      <div class="bar"><span class="maibot-muted">判定日志只记事件类型与结果；玩家消息是游戏内的提问与指令原话，用于改进判定。</span></div>
+    </div>
+    <div class="maibot-card">
+      <div class="card-head"><h2>交互日志</h2></div>
+      <!-- 批 D #12：玩家消息 / 判定 / 用量已合并为一份日志（一个群一个文件），
+           这里按 event 过滤：全部 = ask+cmd+judge 交错，便于对照「问了什么→判了什么」。 -->
+      <div class="row">
+        <select class="maibot-select" id="logGroup"><option value="">选择群号</option></select>
+        <select class="maibot-select" id="logKind" style="max-width:150px">
+          <option value="all">全部记录</option>
+          <option value="judge">只看判定</option>
+          <option value="chat">只看玩家消息</option>
+        </select>
+        <input class="maibot-input" id="logLimit" type="number" value="100" style="max-width:110px">
+        <button class="maibot-button" id="btnLogs">读取</button>
+      </div>
+      <pre class="log maibot-inset" id="logOut">（选择群号后读取）</pre>
+    </div>
+  </section>
+</main>
+<div class="flash maibot-card" id="flash"></div>
+<!-- Round 8 B2：切项保护悬浮条（页内三选一；沙箱无原生弹窗，一律不用） -->
+<div id="switchGuard" hidden style="position:fixed;left:50%;transform:translateX(-50%);bottom:28px;z-index:60;display:flex;gap:8px;align-items:center;padding:10px 14px;">
+  <span class="maibot-muted" id="switchGuardText"></span>
+  <button class="maibot-button maibot-button-primary" id="sgSave">保存并切换</button>
+  <button class="maibot-button" id="sgDiscard">放弃修改</button>
+  <button class="maibot-button" id="sgCancel">取消</button>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const ICON = name => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+
+function flash(msg, isErr) {
+  const el = $("flash");
+  el.textContent = (isErr ? "⚠️ " : "✅ ") + msg;
+  el.style.display = "block";
+  clearTimeout(el._t); el._t = setTimeout(() => { el.style.display = "none"; }, 4000);
+}
+
+// 把宿主侧内部错误翻译成可读中文（不把内部术语甩到界面上）。
+function friendlyError(err) {
+  const msg = err && err.message ? err.message : String(err || "");
+  if (msg.includes("API binding is not declared")) return "页面绑定未声明：页面清单与 webui.json 不一致，请重启插件或检查版本";
+  if (msg.includes("Failed to fetch") || msg.includes("NetworkError") || msg.includes("网络")) return "与宿主通信失败，请刷新页面重试";
+  if (msg.includes("403") || msg.includes("未开放")) return "宿主拒绝了该调用（页面未开放此端点）";
+  if (msg.includes("422")) return "参数不符合端点声明（可能是插件版本与页面不一致）";
+  if (msg.includes("429")) return "请求过于频繁，请稍后再试";
+  if (msg.includes("Two requests are already running")) return "操作过于频繁，请稍候再试";
+  if (msg.includes("502") || msg.includes("timeout") || msg.includes("Timeout")) return "插件响应超时，请稍后重试";
+  return msg;
+}
+
+// ── Host 桥接【单点】──────────────────────────────────────────
+// 前端契约（dashboard/src/lib/plugin-custom-page.ts）：位置参数
+// query(name, args) / action(name, args)，内部已 await ready。
+// 后端契约（webui/routers/plugin/webui_extensions.py 的 _invoke）：
+//   1) 只读走 queries、写入走 actions 两条通道，查不到绑定 403（按 QUERY_ACTIONS 分流）；
+//   2) 失败抛异常或 {success:false} → 本函数统一 throw（再经 friendlyError 转中文）；
+//   3) validate_args 每次都跑（422）：object 级入参一律 JSON 字符串传输；
+//   4) confirmation 由宿主 AlertDialog 代偿（沙箱禁原生弹窗，页面严禁 confirm/alert/prompt）；
+//   5) 并发限流双侧 2：服务端 inflight≥2 → 429；前端 pending≥2 → 客户端熔断。
+//      ⇒ 任何多路刷新一律逐个 await，禁止 .then 链（回归锁死）；
+//   6) 沙箱无 allow-downloads：导出 = 文本框 + 剪贴板；存储/网络类 API 不可用。
+const QUERY_ACTIONS = new Set([
+  "ts_overview", "ts_bank_get", "ts_prompts_get", "ts_persona_get", "ts_api_get",
+  "ts_api_check", "ts_groups", "ts_logs_get", "ts_task_get", "ts_export",
+]);
+
+async function _hostQuery(name, args = {}, kind = "action") {
+  const bridge = window.maibot;
+  if (!bridge) {
+    throw new Error("maibot 桥接不可用（本页需在 MaiBot WebUI 内打开）");
+  }
+  const raw = kind === "query"
+    ? await bridge.query(name, args)
+    : await bridge.action(name, args);
+  if (raw && typeof raw === "object" && raw.success === false) {
+    throw new Error(raw.message || raw.error || ("调用失败: " + name));
+  }
+  return raw;
+}
+
+async function callApi(name, args) {
+  return _hostQuery(name, args, QUERY_ACTIONS.has(name) ? "query" : "action");
+}
+
+function lineJoin(id) { return $(id).value.split("\n").map(s => s.trim()).filter(Boolean); }
+function linesOut(arr) { return (arr || []).join("\n"); }
+function typeLabel(t) { return t === "choice" ? "选择" : "剧情"; }
+function truncate(text, n) { const s = String(text ?? ""); return s.length > n ? s.slice(0, n) + "…" : s; }
+
+// ── 全局状态 ──
+let BANK = { folders: [] };
+let OVERVIEW = null;
+let sel = { folderNo: null, puzzleNo: null };
+let folderEdit = null, puzzleEdit = null;
+let checkedFolders = new Set();
+let checkedPuzzles = new Set();
+let PROMPTS_LIB = null;     // ts_prompts_get 全量（含 display / viewing）
+let PROMPTS_VIEW = "";      // Round 9：当前【查看】的预设（可与启用中的不同，切过去即可编辑）
+let PERSONA_DATA = null;    // ts_persona_get 全量（data/display/active/host）
+let PROMPT_SEL = null;
+let PERSONA_SEL = null;     // {group, key}
+
+// ── 卡片开合（Round 6 §1/§2.7）─────────────────────────────
+const cardStack = [];
+function showCard(name) {
+  const el = document.querySelector(`[data-card="${name}"]`);
+  if (!el) return;
+  el.hidden = false;
+  if (!cardStack.includes(name)) cardStack.push(name);
+  el.scrollIntoView({ block: "nearest" });
+}
+function hideCard(name) {
+  const el = document.querySelector(`[data-card="${name}"]`);
+  if (el) el.hidden = true;
+  const i = cardStack.indexOf(name);
+  if (i >= 0) cardStack.splice(i, 1);
+  if (name === "folderEdit") resetFolderForm();
+  if (name === "puzzleEdit") clearPuzzleEditor();
+  // gen / io：保留状态（草稿与原始材料不清空，方便再打开）
+}
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape" || !cardStack.length) return;
+  hideCard(cardStack[cardStack.length - 1]);
+});
+
+// ── 生成状态机（Round 6 §2.3）───────────────────────────────
+// 挂模块级变量，与标签页无关：切走再切回，running/done 状态不丢。
+const GEN_POLL_MS = 900;
+const GEN_TIMEOUT_MS = 180000;
+const genTask = { kind: null, taskId: "", status: "idle", result: null, error: null, flags: {}, startedAt: 0 };
+
+function genIsRunning() { return genTask.status === "running"; }
+
+async function startGenTask(kind, args) {
+  if (genIsRunning()) { flash("已有生成任务在跑，请稍候", true); return; }
+  genTask.kind = kind; genTask.status = "running"; genTask.result = null; genTask.error = null; genTask.flags = {};
+  genTask.startedAt = Date.now();
+  renderGenUI();
+  try {
+    const api = kind === "puzzle" ? "ts_puzzle_generate" : "ts_persona_gen";
+    const r = await callApi(api, args);
+    if (r.status === "busy") {
+      genTask.status = "error"; genTask.error = { message: "任务繁忙，请稍后再试", log: "" };
+      renderGenUI(); return;
+    }
+    genTask.taskId = r.task_id;
+    void genPollLoop();
+  } catch (e) {
+    genTask.status = "error"; genTask.error = { message: friendlyError(e), log: "" };
+    renderGenUI();
+  }
+}
+
+async function genPollLoop() {
+  // ts_task_get 的六种 status 全部分支：running/done/error/cancelled/unknown/busy
+  while (genTask.status === "running") {
+    if (Date.now() - genTask.startedAt > GEN_TIMEOUT_MS) {
+      genTask.status = "error";
+      genTask.error = { message: "生成超时（180s），可重试", log: "" };
+      renderGenUI(); return;
+    }
+    await new Promise(r => setTimeout(r, GEN_POLL_MS));
+    if (genTask.status !== "running") return;  // 用户重新生成等场景
+    let t;
+    try { t = await callApi("ts_task_get", { task_id: genTask.taskId }); }
+    catch (e) { continue; }  // 瞬时通信失败：继续轮询
+    if (t.status === "running") continue;
+    if (t.status === "done") { genTask.status = "done"; genTask.result = t.result; genTask.flags = t.flags || {}; renderGenUI(); return; }
+    if (t.status === "error") {
+      genTask.status = "error";
+      genTask.error = { message: t.error_message || "生成失败", log: t.error_log || "" };
+      renderGenUI(); return;
+    }
+    if (t.status === "cancelled") {
+      genTask.status = "error"; genTask.error = { message: "任务被取消", log: "" }; renderGenUI(); return;
+    }
+    if (t.status === "unknown") {
+      genTask.status = "error"; genTask.error = { message: "任务不存在或已过期", log: "" }; renderGenUI(); return;
+    }
+    if (t.status === "busy") {
+      genTask.status = "error"; genTask.error = { message: "任务繁忙，请稍后再试", log: "" }; renderGenUI(); return;
+    }
+  }
+}
+
+function renderGenUI() {
+  const running = genIsRunning();
+  // 页头徽章：任一任务 running 时可见（跨标签）
+  const badge = $("genBadge");
+  badge.hidden = !running;
+  if (running) badge.innerHTML = `${ICON("spinner").replace('class="ico"', 'class="ico spin"')} 生成中`;
+  // 主按钮（题库卡④）。跑过一次（done 或 error）就显示「重新生成」，
+  // 仅当原始材料框清空且无结果时回到「用 AI 生成草稿」（00:44 验收③）
+  const bankBtn = $("btnGenPuzzle");
+  const bankDisabled = running && genTask.kind !== "puzzle";
+  bankBtn.disabled = running || bankDisabled;
+  bankBtn.title = bankDisabled ? "已有生成任务在跑" : "";
+  const hasPuzzleResult = genTask.status === "done" && genTask.kind === "puzzle" && genTask.result;
+  const showRegenPuzzle = (genTask.status === "done" || genTask.status === "error") && genTask.kind === "puzzle"
+    && ($("rawText").value.trim() !== "" || hasPuzzleResult);
+  if (running && genTask.kind === "puzzle") {
+    bankBtn.innerHTML = `${ICON("spinner").replace('class="ico"', 'class="ico spin"')} 正在生成…`;
+  } else {
+    bankBtn.innerHTML = `${ICON("sparkles")} ${showRegenPuzzle ? "重新生成" : "用 AI 生成草稿"}`;
+  }
+  // 状态行 / 结果区 / 错误块（题库卡④）；「应用」按钮紧跟主按钮（00:44 验收①）
+  const st = $("genStatus");
+  st.hidden = !(running && genTask.kind === "puzzle");
+  if (st.hidden === false) st.innerHTML = `${ICON("spinner").replace('class="ico"', 'class="ico spin"')} 正在生成，可以切到别的标签页，任务会在后台继续`;
+  const applyBtn = $("btnDraftApply");
+  applyBtn.hidden = !hasPuzzleResult;
+  applyBtn.innerHTML = `${ICON("check")} 应用`;
+  const resWrap = $("genResultWrap");
+  resWrap.hidden = !hasPuzzleResult;
+  if (hasPuzzleResult) renderPuzzlePreview(genTask.result);
+  const errWrap = $("genErrorWrap");
+  const hasPuzzleError = genTask.status === "error" && genTask.kind === "puzzle";
+  errWrap.hidden = !hasPuzzleError;
+  if (hasPuzzleError) {
+    $("genErrorText").textContent = "生成失败：" + (genTask.error.message || "未知错误");
+    $("genErrorLogDetails").hidden = !genTask.error.log;
+    $("genErrorLog").textContent = genTask.error.log || "";
+  }
+  // 人设卡（提示词页），规则与题库侧一致
+  const pBtn = $("btnPersonaGen");
+  const pDisabled = running && genTask.kind !== "persona";
+  pBtn.disabled = running || pDisabled;
+  pBtn.title = pDisabled ? "已有生成任务在跑" : "";
+  const hasPersonaResult = genTask.status === "done" && genTask.kind === "persona" && genTask.result;
+  const showRegenPersona = (genTask.status === "done" || genTask.status === "error") && genTask.kind === "persona"
+    && ($("genPersonaDesc").value.trim() !== "" || hasPersonaResult);
+  if (running && genTask.kind === "persona") {
+    pBtn.innerHTML = `${ICON("spinner").replace('class="ico"', 'class="ico spin"')} 正在生成…`;
+  } else {
+    pBtn.innerHTML = `${ICON("sparkles")} ${showRegenPersona ? "重新生成" : "生成全套输出词草稿"}`;
+  }
+  const pApply = $("btnPersonaDraftApply");
+  pApply.hidden = !hasPersonaResult;
+  pApply.innerHTML = `${ICON("check")} 应用`;
+  const pst = $("personaGenStatus");
+  pst.hidden = !(running && genTask.kind === "persona");
+  if (pst.hidden === false) pst.innerHTML = `${ICON("spinner").replace('class="ico"', 'class="ico spin"')} 正在生成，可以切到别的标签页，任务会在后台继续`;
+  const pRes = $("personaGenResultWrap");
+  pRes.hidden = !hasPersonaResult;
+  if (hasPersonaResult) renderPersonaPreview(genTask.result);
+  const pErr = $("personaGenErrorWrap");
+  const hasPersonaError = genTask.status === "error" && genTask.kind === "persona";
+  pErr.hidden = !hasPersonaError;
+  if (hasPersonaError) {
+    $("personaGenErrorText").textContent = "生成失败：" + (genTask.error.message || "未知错误");
+    $("personaGenErrorLogDetails").hidden = !genTask.error.log;
+    $("personaGenErrorLog").textContent = genTask.error.log || "";
+  }
+}
+
+function renderPersonaPreview(draft) {
+  // 结构化摘要：键数 + 前几个键的中文名（catalog 元数据），原始 JSON 折叠在下方
+  const wrap = $("personaGenPreview"); wrap.innerHTML = "";
+  const keys = Object.keys(draft || {}).sort();
+  const rows = [["输出词键", keys.length + " 个"]];
+  const named = keys.slice(0, 6).map(k => (PERSONA_DATA.display || {})[k]?.title || k);
+  rows.push(["包含", named.join("、") + (keys.length > 6 ? " 等" : "")]);
+  for (const [k, v] of rows) {
+    const a = document.createElement("div"); a.className = "k2"; a.textContent = k;
+    const b = document.createElement("div"); b.textContent = v;
+    wrap.append(a, b);
+  }
+  // Round 8 A3 / Round 13：偏离键已被服务端回退为基础文案，如实标注【哪个键 + 为什么】
+  const fbCount = (genTask.flags || {}).fallback_count || 0;
+  if (fbCount > 0) {
+    const flags = genTask.flags || {};
+    const reasons = flags.fallback_reasons || {};
+    const detail = (flags.fallback_keys || []).map((k) => reasons[k] ? k + "（" + reasons[k] + "）" : k).join("、");
+    const a = document.createElement("div"); a.className = "k2"; a.textContent = "偏离回退";
+    const b = document.createElement("div"); b.className = "maibot-muted";
+    b.textContent = fbCount + " 个键已回退为基础文案：" + detail + "。可稍后重新生成，或直接在左侧手动改这一条。";
+    wrap.append(a, b);
+  }
+  $("personaDraftBox").textContent = JSON.stringify(draft, null, 2);
+}
+
+function renderPuzzlePreview(draft) {
+  const wrap = $("genPreview"); wrap.innerHTML = "";
+  const flags = genTask.flags || {};
+  const answerSuffix = flags.answer_is_raw ? "（原文，未改写）" : "";
+  const rows = [
+    ["标题", truncate(draft.title, 40)],
+    ["汤面（真题目）", truncate(draft.surface, 120)],
+    ["答案类型", typeLabel(draft.answer_type)],
+    ["关键线索", (draft.key_clues || []).length + " 条"],
+    ["提示", (draft.hints || []).length + " 条"],
+    ["汤底（答案）", truncate(draft.answer_text, 120) + answerSuffix],
+  ];
+  for (const [k, v] of rows) {
+    const a = document.createElement("div"); a.className = "k2"; a.textContent = k;
+    const b = document.createElement("div"); b.textContent = v;
+    wrap.append(a, b);
+  }
+  if (flags.dequestioned) {
+    // Round 8 A2：服务端对汤面做了去疑问句的确定性兜底，如实标注
+    const a = document.createElement("div"); a.className = "k2"; a.textContent = "自动修正";
+    const b = document.createElement("div"); b.className = "maibot-muted"; b.textContent = "已自动去掉疑问句";
+    wrap.append(a, b);
+  }
+  $("draftBox").textContent = JSON.stringify(draft, null, 2);
+}
+
+// ── 标签切换（每个分支只发一路刷新，且 await）──
+$("tabs").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-tab]"); if (!btn) return;
+  const tab = btn.dataset.tab;
+  const curBtn = document.querySelector("nav.tabs button.active");
+  const curTab = curBtn ? curBtn.dataset.tab : "";
+  if (tab === curTab) return;
+  const applyTab = () => {
+    document.querySelectorAll("nav.tabs button").forEach(b => b.classList.toggle("active", b === btn));
+    document.querySelectorAll("section.tab").forEach(s => s.classList.toggle("active", s.id === "tab-" + tab));
+    void (async () => {
+      if (tab === "bank") await refreshBank();
+      if (tab === "prompts") {
+        // Round 9：保住"查看中的预设"，否则切个 tab 就把查看目标重置回启用预设
+        await refreshPrompts(PROMPTS_VIEW || undefined);
+        await refreshPersona();
+      }
+      if (tab === "api") await refreshApi();
+      if (tab === "status") await refreshGroups();
+    })();
+  };
+  // Round 9：离开「提示词/输出词」页时若有未保存修改，先问一句（此前切 tab 会静默丢弃）
+  const leavingEditor = curTab === "prompts" && (promptDirty() || personaDirty());
+  if (!leavingEditor) { applyTab(); return; }
+  requestSwitch(() => true, applyTab, async () => {
+    if (promptDirty()) await savePromptsNow();
+    if (personaDirty()) await savePersonaNow();
+  });
+});
+
+// ── 运行状态（页头 4 个徽章；provider/模型/前缀进状态页）──
+async function refreshOverview() {
+  try {
+    OVERVIEW = await callApi("ts_overview");
+    const o = OVERVIEW;
+    $("overview").innerHTML = "";
+    const badges = [["题册", o.folders], ["题目", o.puzzles], ["群", o.groups], ["游戏中", o.in_game]];
+    for (const [name, value] of badges) {
+      const span = document.createElement("span");
+      span.className = "maibot-badge";
+      span.textContent = name + " " + value;
+      $("overview").appendChild(span);
+    }
+    $("runtimeBadges").innerHTML = "";
+    for (const [name, value] of [["provider", o.provider], ["模型", o.model], ["适配前缀", o.adapter_prefix]]) {
+      const span = document.createElement("span");
+      span.className = "maibot-badge";
+      span.textContent = name + ": " + value;
+      $("runtimeBadges").appendChild(span);
+    }
+  } catch (e) { $("overview").textContent = "运行状态读取失败：" + friendlyError(e); }
+}
+
+// ── 题库：列表 + 详情 ──
+let bankRequest = 0;
+async function refreshBank() {
+  const request = ++bankRequest;
+  try {
+    const next = await callApi("ts_bank_get");
+    if (request !== bankRequest) return;
+    if (next.revision !== BANK.revision) {
+      checkedFolders.clear();
+      checkedPuzzles.clear();
+      sel.puzzleNo = null;
+      $("btnPuzzleDelete").hidden = true;
+    }
+    BANK = next;
+    const folders = BANK.folders || [];
+    if (sel.folderNo === null || !(folders[sel.folderNo - 1])) {
+      sel.folderNo = folders.length ? 1 : null;
+      sel.puzzleNo = null;
+    }
+    renderFolders();
+    renderPuzzles();
+    return true;
+  } catch (e) { flash("题册读取失败：" + friendlyError(e), true); }
+}
+
+function renderFolders() {
+  const wrap = $("folderList"); wrap.innerHTML = "";
+  const folders = BANK.folders || [];
+  $("folderEmpty").hidden = folders.length > 0;
+  for (let i = 0; i < folders.length; i++) {
+    const no = i + 1;
+    const f = folders[i];
+    const row = document.createElement("div");
+    row.className = "list-row" + (sel.folderNo === no ? " selected" : "");
+    const chk = document.createElement("input");
+    chk.type = "checkbox"; chk.checked = checkedFolders.has(no);
+    chk.onchange = () => { chk.checked ? checkedFolders.add(no) : checkedFolders.delete(no); updateBatchButtons(); };
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = no + " · " + f.title + " · " + (f.puzzles || []).length + " 题";
+    title.style.cursor = "pointer";
+    title.onclick = () => selectFolder(no);
+    const edit = document.createElement("button");
+    edit.className = "maibot-button"; edit.innerHTML = `${ICON("pencil")} 编辑`;
+    edit.onclick = () => startFolderEdit(no);
+    const del = document.createElement("button");
+    del.className = "maibot-button maibot-button-danger"; del.innerHTML = `${ICON("trash")} 删除`;
+    del.onclick = async () => {
+      try { await callApi("ts_folder_delete", { no }); await refreshBank(); }
+      catch (e) { flash(friendlyError(e), true); }
+    };
+    row.append(chk, title, edit, del);
+    wrap.appendChild(row);
+  }
+  updateBatchButtons();
+}
+
+function selectFolder(no) {
+  if (sel.folderNo === no) return;
+  if (puzzleDirty()) flash("上一条修改未保存，已丢弃");
+  hideCard("puzzleEdit");
+  sel.folderNo = no;
+  checkedPuzzles.clear();
+  renderFolders(); renderPuzzles();
+}
+
+function startFolderEdit(no) {
+  const f = (BANK.folders || [])[no - 1];
+  if (!f) return;
+  folderEdit = { no, revision: BANK.revision, folder: f };
+  $("fTitle").value = f.title;
+  // 读取兼容：world_rules 非空时一次性拼进预设展示（写入时落 background、world_rules 清空）
+  $("fPreset").value = f.world_rules && f.world_rules.trim()
+    ? f.background + "\n\n" + f.world_rules
+    : (f.background || "");
+  $("btnFolderSave").innerHTML = `${ICON("check")} 保存题册`;
+  showCard("folderEdit");
+  updateFolderDirty();
+}
+
+function resetFolderForm() {
+  folderEdit = null;
+  $("fTitle").value = ""; $("fPreset").value = "";
+  $("btnFolderSave").innerHTML = `${ICON("check")} 保存题册`;
+  $("folderUnsaved").hidden = true;
+  $("btnFolderSave").disabled = true;
+}
+
+$("btnNewFolder").onclick = () => { resetFolderForm(); showCard("folderEdit"); };
+$("btnEmptyNewFolder").onclick = () => { resetFolderForm(); showCard("folderEdit"); };
+$("btnOpenIO").onclick = () => showCard("io");
+$("btnEmptyImport").onclick = () => showCard("io");
+$("btnFolderClose").onclick = () => hideCard("folderEdit");
+$("btnFolderCancel").onclick = () => hideCard("folderEdit");
+
+function folderDirty() {
+  const f = folderEdit && folderEdit.folder;
+  const baselineTitle = f ? f.title : "";
+  const baselinePreset = f ? (f.world_rules && f.world_rules.trim()
+    ? f.background + "\n\n" + f.world_rules : (f.background || "")) : "";
+  return ($("fTitle").value !== baselineTitle) || ($("fPreset").value !== baselinePreset);
+}
+function updateFolderDirty() {
+  const dirty = folderDirty();
+  $("folderUnsaved").hidden = !dirty;
+  $("btnFolderSave").disabled = !dirty;
+}
+$("fTitle").oninput = updateFolderDirty;
+$("fPreset").oninput = updateFolderDirty;
+
+$("btnFolderSave").onclick = async () => {
+  const title = $("fTitle").value.trim();
+  if (!title) { flash("请先填写题册标题", true); return; }
+  const target = folderEdit;
+  const args = { title, background: $("fPreset").value, world_rules: "" };
+  if (target) Object.assign(args, { no: target.no, expected_revision: target.revision });
+  try {
+    const r = await callApi("ts_folder_save", args);
+    if (!r.saved) { flash(r.reason || "题册保存失败", true); return; }
+    flash(target ? "题册已更新" : "题册已添加");
+    if (folderEdit === target && $("fTitle").value.trim() === title && $("fPreset").value === args.background) {
+      hideCard("folderEdit");
+    }
+    await refreshBank();
+    await refreshOverview();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+function renderPuzzles() {
+  const wrap = $("puzzleList"); wrap.innerHTML = "";
+  const effNo = sel.folderNo;
+  const folder = effNo ? (BANK.folders || [])[effNo - 1] : null;
+  const puzzles = folder ? folder.puzzles : [];
+  const badge = $("puzzleFolderBadge");
+  badge.hidden = !folder;
+  if (folder) badge.textContent = effNo + " · " + folder.title;
+  $("puzzleEmpty").hidden = puzzles.length > 0 || !folder;
+  for (let i = 0; i < puzzles.length; i++) {
+    const no = i + 1;
+    const p = puzzles[i];
+    const row = document.createElement("div");
+    row.className = "list-row" + (effNo && sel.puzzleNo === no ? " selected" : "");
+    const chk = document.createElement("input");
+    chk.type = "checkbox"; chk.checked = checkedPuzzles.has(no);
+    chk.onchange = () => { chk.checked ? checkedPuzzles.add(no) : checkedPuzzles.delete(no); updateBatchButtons(); };
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = effNo + "-" + no + " · " + p.title + " · " + typeLabel(p.answer_type) + " · " + (p.key_clues || []).length + " 线索";
+    title.style.cursor = "pointer";
+    title.onclick = () => editPuzzle(no);
+    const edit = document.createElement("button");
+    edit.className = "maibot-button"; edit.innerHTML = `${ICON("pencil")} 编辑`;
+    edit.onclick = () => editPuzzle(no);
+    const del = document.createElement("button");
+    del.className = "maibot-button maibot-button-danger"; del.innerHTML = `${ICON("trash")} 删除`;
+    del.onclick = async () => {
+      try { await callApi("ts_puzzle_delete", { folder_no: effNo, puzzle_no: no }); await refreshBank(); }
+      catch (e) { flash(friendlyError(e), true); }
+    };
+    row.append(chk, title, edit, del);
+    wrap.appendChild(row);
+  }
+  updateBatchButtons();
+}
+
+function updateBatchButtons() {
+  $("btnBatchDeleteFolders").hidden = checkedFolders.size === 0;
+  $("btnBatchDeleteFolders").textContent = "批量删除（" + checkedFolders.size + "）";
+  $("btnBatchDeletePuzzles").hidden = checkedPuzzles.size === 0 || !sel.folderNo;
+  $("btnBatchDeletePuzzles").textContent = "批量删除（" + checkedPuzzles.size + "）";
+}
+
+$("btnBatchDeleteFolders").onclick = async () => {
+  try {
+    const selected = sel.folderNo;
+    const selGone = selected !== null && checkedFolders.has(selected);
+    const r = await callApi("ts_batch_delete", {
+      kind: "folders", items_json: JSON.stringify([...checkedFolders]), expected_revision: BANK.revision
+    });
+    flash("已删除 " + r.deleted + " 册");
+    checkedFolders.clear();
+    if (selGone && sel.folderNo === selected) sel.folderNo = null;
+    await refreshBank();
+    await refreshOverview();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnBatchDeletePuzzles").onclick = async () => {
+  try {
+    const items = [...checkedPuzzles].map(no => [sel.folderNo, no]);
+    const r = await callApi("ts_batch_delete", {
+      kind: "puzzles", items_json: JSON.stringify(items), expected_revision: BANK.revision
+    });
+    flash("已删除 " + r.deleted + " 题");
+    checkedPuzzles.clear();
+    await refreshBank();
+    await refreshOverview();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+// ── 题目编辑器（卡片⑤）──
+const PUZZLE_FIELDS = ["pTitle", "pSurface", "pType", "pOptions", "pClues", "pHints", "pGuidances", "pAnswer", "pThreshold"];
+let puzzleBaseline = "";
+
+function puzzleFromForm() {
+  return { title: $("pTitle").value, surface: $("pSurface").value,
+    key_clues: lineJoin("pClues"), hints: lineJoin("pHints"), guidances: lineJoin("pGuidances"),
+    answer_type: $("pType").value, answer_text: $("pAnswer").value,
+    answer_options: $("pType").value === "choice" ? lineJoin("pOptions") : [],
+    clear_threshold: $("pThreshold").value ? Number($("pThreshold").value) : null };
+}
+function puzzleToForm(p, draft = false) {
+  $("pTitle").value = p.title || ""; $("pSurface").value = p.surface || "";
+  $("pClues").value = linesOut(p.key_clues); $("pHints").value = linesOut(p.hints);
+  $("pGuidances").value = linesOut(p.guidances); $("pType").value = p.answer_type || "story";
+  $("pAnswer").value = p.answer_text || ""; $("pThreshold").value = p.clear_threshold ?? "";
+  $("pOptions").value = linesOut(p.answer_options);
+  syncOptionsVisibility();
+  puzzleBaseline = draft ? null : puzzleFormSig();
+  updatePuzzleDirty();
+}
+function puzzleFormSig() { return JSON.stringify(PUZZLE_FIELDS.map(id => $(id).value)); }
+function puzzleDirty() { return puzzleEdit !== null && puzzleFormSig() !== puzzleBaseline; }
+function updatePuzzleDirty() {
+  const dirty = puzzleDirty();
+  $("puzzleUnsaved").hidden = !dirty;
+  $("btnPuzzleSave").disabled = !dirty;
+}
+PUZZLE_FIELDS.forEach(id => { $(id).oninput = updatePuzzleDirty; $(id).onchange = updatePuzzleDirty; });
+
+function syncOptionsVisibility() {
+  const isChoice = $("pType").value === "choice";
+  $("pOptions").hidden = !isChoice;
+  $("pOptionsLabel").hidden = !isChoice;
+}
+$("pType").onchange = () => { syncOptionsVisibility(); updatePuzzleDirty(); };
+
+function clearPuzzleEditor() {
+  puzzleEdit = null;
+  sel.puzzleNo = null;
+  puzzleToForm({});
+  $("editingLabel").textContent = "";
+  $("btnPuzzleReload").hidden = true;
+  $("btnPuzzleDelete").hidden = true;
+}
+
+function editPuzzle(no) {
+  if (sel.puzzleNo !== null && sel.puzzleNo !== no && puzzleDirty()) flash("上一条修改未保存，已丢弃");
+  const folder = (BANK.folders || [])[sel.folderNo - 1];
+  const p = folder && folder.puzzles[no - 1];
+  if (!p) return;
+  sel.puzzleNo = no;
+  puzzleEdit = {
+    folder_no: sel.folderNo, puzzle_no: no,
+    expected_puzzle_id: p.puzzle_id, expected_revision: BANK.revision
+  };
+  puzzleToForm(p);
+  $("editingLabel").textContent = "正在编辑：" + sel.folderNo + "-" + no + " " + (p.title || "");
+  $("btnPuzzleReload").hidden = false;
+  $("btnPuzzleDelete").hidden = false;
+  showCard("puzzleEdit");
+  renderPuzzles();
+}
+
+function startNewPuzzle(draft = null) {
+  if (!sel.folderNo) { flash("先在左侧选择或新建题册", true); return; }
+  if (!draft && puzzleDirty()) flash("上一条修改未保存，已丢弃");
+  sel.puzzleNo = null;
+  puzzleEdit = { folder_no: sel.folderNo, expected_revision: BANK.revision };
+  puzzleToForm(draft || {}, !!draft);
+  $("editingLabel").textContent = (draft ? "草稿已应用" : "新题目") + "（将存入题册 " + sel.folderNo + "）";
+  $("btnPuzzleReload").hidden = true;
+  $("btnPuzzleDelete").hidden = true;
+  showCard("puzzleEdit");
+  renderPuzzles();
+}
+$("btnPuzzleNew").onclick = () => startNewPuzzle();
+$("btnEmptyNewPuzzle").onclick = () => $("btnPuzzleNew").onclick();
+$("btnOpenGen").onclick = () => showCard("gen");
+$("btnEmptyGen").onclick = () => showCard("gen");
+$("btnPuzzleEditClose").onclick = () => hideCard("puzzleEdit");
+$("btnGenClose").onclick = () => hideCard("gen");
+$("btnIOClose").onclick = () => hideCard("io");
+
+$("btnPuzzleReload").onclick = async () => {
+  const target = puzzleEdit;
+  if (!target || !target.expected_puzzle_id) return;
+  const before = puzzleFormSig();
+  if (!await refreshBank() || puzzleEdit !== target || puzzleFormSig() !== before) return;
+  for (const [i, folder] of BANK.folders.entries()) {
+    const index = folder.puzzles.findIndex(p => p.puzzle_id === target.expected_puzzle_id);
+    if (index < 0) continue;
+    selectFolder(i + 1);
+    editPuzzle(index + 1);
+    flash("已重新载入（丢弃未保存的修改）");
+    return;
+  }
+  flash("原题已被删除，请重新选择题目", true);
+};
+
+$("btnPuzzleSave").onclick = async () => {
+  const target = puzzleEdit;
+  if (!target) return;
+  if (!$("pTitle").value.trim()) { flash("请填写题目标题", true); return; }
+  const data = puzzleFromForm();
+  const threshold = data.clear_threshold;
+  if (threshold !== null && (!Number.isInteger(threshold) || threshold < 1 || threshold > data.key_clues.length)) {
+    flash("通关阈值必须是正整数且不能超过关键线索数", true); return;
+  }
+  const before = puzzleFormSig();
+  const args = { ...target, data_json: JSON.stringify(data) };
+  try {
+    const r = await callApi("ts_puzzle_save", args);
+    // Round 13：服务端校验失败走结构化拒绝（saved:false + reason），把原因原样显示出来
+    if (r && r.saved === false) { flash(r.reason || "保存失败：题目内容不合法", true); return; }
+    flash("已保存：" + r.no);
+    await refreshBank();
+    await refreshOverview();
+    if (puzzleEdit !== target || puzzleFormSig() !== before || r.revision !== BANK.revision) return;
+    const [f, p] = r.no.split("-").map(Number);
+    if (f === sel.folderNo) editPuzzle(p);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnPuzzleDelete").onclick = async () => {
+  const target = puzzleEdit;
+  if (!target || !target.puzzle_no) return;
+  try {
+    await callApi("ts_batch_delete", {
+      kind: "puzzles", items_json: JSON.stringify([[target.folder_no, target.puzzle_no]]),
+      expected_revision: target.expected_revision
+    });
+    flash("已删除");
+    if (puzzleEdit === target) hideCard("puzzleEdit");
+    await refreshBank();
+    await refreshOverview();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+// ── 生成（卡片④）：入口 + 应用 ──
+$("btnGenPuzzle").onclick = () => {
+  if (!$("rawText").value.trim()) { flash("先粘贴原始材料", true); return; }
+  // Round 8 A1：answer_is_raw=true → 原文即答案（answer_text 由服务端直接赋原文）
+  void startGenTask("puzzle", { raw_text: $("rawText").value, folder_no: sel.folderNo || 0, answer_is_raw: !!$("genLiteral").checked });
+};
+$("rawText").oninput = () => renderGenUI();  // 仅更新按钮态（跑过一次→重新生成），无网络调用
+$("genPersonaDesc").oninput = () => renderGenUI();
+$("genPersonaName").oninput = () => renderGenUI();
+
+$("btnDraftApply").onclick = () => {
+  // 应用会覆盖表单（按钮 title 已注明）；应用后定位到编辑卡并高亮保存按钮
+  if (genTask.kind !== "puzzle" || !genTask.result) return;
+  if (!sel.folderNo) { flash("先在左侧选择或新建题册", true); return; }
+  startNewPuzzle(genTask.result);
+  const save = $("btnPuzzleSave");
+  save.classList.remove("pulse-once"); void save.offsetWidth; save.classList.add("pulse-once");
+  flash("已填入，记得点保存");
+};
+
+document.querySelectorAll("button[data-gen]").forEach(btn => {
+  btn.onclick = async () => {
+    if (!sel.folderNo || !sel.puzzleNo) { flash("先在列表中选中题目，再单字段再生成", true); return; }
+    if (!$("pAnswer").value.trim()) { flash("先填写汤底（答案），单字段再生成按答案推敲", true); return; }
+    const target = puzzleEdit;
+    try {
+      const r = await callApi("ts_field_generate", { folder_no: sel.folderNo, puzzle_no: sel.puzzleNo, field: btn.dataset.gen });
+      if (r.status === "busy") { flash("任务繁忙，请稍后再试", true); return; }
+      await pollFieldTask(r.task_id, (res, flags) => {
+        if (puzzleEdit !== target || target.expected_revision !== BANK.revision) return;
+        const value = res[btn.dataset.gen];
+        if (fillDraftField(btn.dataset.gen, value)) flash("已替换「" + btn.dataset.gen + "」为生成结果");
+        // Round 8 A2：服务端对汤面做了去疑问句兜底，如实提示
+        if (flags && flags.dequestioned) flash("已自动去掉疑问句");
+      });
+    } catch (e) { flash(friendlyError(e), true); }
+  };
+});
+function fillDraftField(field, value) {
+  const map = { title: "pTitle", surface: "pSurface", key_clues: "pClues", hints: "pHints", guidances: "pGuidances", answer_text: "pAnswer", answer_options: "pOptions" };
+  const id = map[field];
+  if (!id) return false;
+  const el = $(id);
+  el.value = Array.isArray(value) ? linesOut(value) : String(value ?? "");
+  if (field === "answer_options") { $("pType").value = "choice"; syncOptionsVisibility(); }
+  updatePuzzleDirty();
+  return true;
+}
+async function pollFieldTask(taskId, into) {
+  for (let i = 0; i < 200; i++) {
+    await new Promise(r => setTimeout(r, GEN_POLL_MS));
+    const t = await callApi("ts_task_get", { task_id: taskId });
+    if (t.status === "done") { into(t.result, t.flags || {}); return; }
+    if (t.status === "error") { flash("生成失败：" + (t.error_message || t.error_kind || "未知"), true); return; }
+    if (t.status === "cancelled") { flash("任务被取消", true); return; }
+    if (t.status === "unknown" || t.status === "busy") { flash("任务不存在或繁忙，请重试", true); return; }
+  }
+  flash("轮询超时", true);
+}
+
+// ── 导入 / 导出（卡片⑥）──
+$("btnImport").onclick = async () => {
+  try {
+    const content = JSON.stringify(JSON.parse($("importBox").value));
+    if (content.length > 65536) { flash("题库过大，请按题册拆成多份，每份最多 65,536 个字符。", true); return; }
+    const r = await callApi("ts_import", { content });
+    flash(`已导入 ${r.imported_folders} 册 / ${r.imported_puzzles} 题`);
+    await refreshBank();
+    await refreshOverview();
+  }
+  catch (e) { flash("导入失败：" + friendlyError(e), true); }
+};
+$("btnExport").onclick = async () => {
+  // 沙箱无 allow-downloads：导出 = 文本框展示 + 自动全选 + 剪贴板（失败不报错）。
+  try {
+    const data = await callApi("ts_export");
+    const box = $("exportBox");
+    box.value = JSON.stringify(data.bank, null, 2);
+    box.focus(); box.select();
+    if (JSON.stringify(data.bank).length > 65536) {
+      flash("已全选完整题库，请复制备份。恢复时须按题册拆分，每份最多 65,536 个字符。", true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(box.value);
+      flash("题库 JSON 已复制到剪贴板（也可在下方文本框 Ctrl+C 手动复制）");
+    } catch {
+      flash("题库 JSON 已生成并全选，请 Ctrl+C 复制后存盘");
+    }
+  } catch (e) { flash("导出失败：" + friendlyError(e), true); }
+};
+
+// ── Round 23：函数标签（占位符）渲染 ─────────────────────────────
+// 规则（用户要求）：
+//  · 两行展示：第一行＝本条建议使用的标签，第二行＝其余可用标签；
+//  · 标签出现在编辑区正文里 → 高亮为该主题主色；否则灰白；
+//  · 点击任一标签＝复制 `{key}` 并在光标处插入。
+const FN_COPY_TIP = "点击复制，并插入到光标处";
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* 沙箱可能禁剪贴板：降级 */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) { return false; }
+}
+
+function usedTokens(editorId) {
+  const editor = $(editorId);
+  const text = (editor && editor.value) || "";
+  const found = new Set();
+  const re = /\{(\w+)\}/g;
+  let m;
+  while ((m = re.exec(text)) !== null) found.add(m[1]);
+  return found;
+}
+
+function makeFnChip(token, label, used, editorId) {
+  const chip = document.createElement("span");
+  chip.className = "fn-chip" + (used ? " used" : "");
+  chip.title = FN_COPY_TIP + "：{" + token + "}";
+  const name = document.createElement("span");
+  name.textContent = label || token;
+  const tk = document.createElement("span");
+  tk.className = "fn-token";
+  tk.textContent = "{" + token + "}";
+  chip.append(name, tk);
+  chip.onclick = async () => {
+    const ok = await copyText("{" + token + "}");
+    const editor = $(editorId);
+    if (editor && typeof editor.selectionStart === "number") {
+      const start = editor.selectionStart, end = editor.selectionEnd;
+      const value = editor.value;
+      editor.value = value.slice(0, start) + "{" + token + "}" + value.slice(end);
+      const pos = start + token.length + 2;
+      editor.setSelectionRange(pos, pos);
+      editor.dispatchEvent(new Event("input"));
+    }
+    chip.classList.add("copied");
+    setTimeout(() => chip.classList.remove("copied"), 600);
+    flash(ok ? "已复制 {" + token + "}" : "已插入 {" + token + "}（剪贴板不可用）", !ok);
+  };
+  return chip;
+}
+
+function renderFnChips(opts) {
+  const used = usedTokens(opts.editorId);
+  const labels = opts.labels || {};
+  const primary = $(opts.primaryId), others = $(opts.othersId);
+  primary.innerHTML = ""; others.innerHTML = "";
+  const suggested = opts.suggested || [];
+  const suggestedSet = new Set(suggested);
+  for (const token of suggested) {
+    primary.appendChild(makeFnChip(token, labels[token], used.has(token), opts.editorId));
+  }
+  for (const token of Object.keys(opts.variables || {})) {
+    if (suggestedSet.has(token)) continue;
+    others.appendChild(makeFnChip(token, labels[token], used.has(token), opts.editorId));
+  }
+  if (!primary.children.length) {
+    const empty = document.createElement("span");
+    empty.className = "maibot-muted"; empty.style.fontSize = "12px";
+    empty.textContent = "（本条无建议函数）";
+    primary.appendChild(empty);
+  }
+  if (!others.children.length) {
+    const empty = document.createElement("span");
+    empty.className = "maibot-muted"; empty.style.fontSize = "12px";
+    empty.textContent = "（没有其他可用函数）";
+    others.appendChild(empty);
+  }
+}
+
+// ── 提示词库（左列表 + 右编辑器；中文名为主、英文键作副标题）──
+async function refreshPrompts(preset) {
+  try {
+    // Round 9：查看与启用解耦 —— 传 preset 即查看/编辑该预设（服务端只读，不改变启用状态）
+    PROMPTS_LIB = await callApi("ts_prompts_get", preset ? { preset } : {});
+    PROMPTS_VIEW = PROMPTS_LIB.viewing || PROMPTS_LIB.active || "";
+    $("liveCommandStatus").textContent = PROMPTS_LIB.true_random_enabled
+      ? "已开启" : "未开启，可在插件配置的「游戏 → 真随机开汤」中开启";
+    $("editLivePrompt").disabled = !PROMPTS_LIB.prompts?.puzzle_live;
+    renderPromptPresets();
+    renderPromptList();
+    if (!PROMPT_SEL || !(PROMPTS_LIB.prompts || {})[PROMPT_SEL]) {
+      const first = Object.keys(PROMPTS_LIB.prompts || {}).sort()[0];
+      if (first) await selectPrompt(first);
+    } else {
+      await selectPrompt(PROMPT_SEL);
+    }
+  } catch (e) { flash(friendlyError(e), true); }
+}
+
+function renderPromptList() {
+  const wrap = $("promptList"); wrap.innerHTML = "";
+  const kw = ($("promptSearch").value || "").trim().toLowerCase();
+  const display = PROMPTS_LIB.display || {};
+  for (const key of Object.keys(PROMPTS_LIB.prompts || {}).sort()) {
+    const meta = display[key] || {};
+    const hay = (key + " " + (meta.title || "") + " " + (meta.description || "")).toLowerCase();
+    if (kw && !hay.includes(kw)) continue;
+    const row = document.createElement("div");
+    row.className = "list-row" + (PROMPT_SEL === key ? " selected" : "");
+    row.style.cursor = "pointer";
+    // Round 9：切词项也要过守卫，否则未保存的修改会被静默丢弃
+    row.onclick = () => {
+      if (PROMPT_SEL === key) return;
+      requestSwitch(promptDirty, async () => { await selectPrompt(key); }, savePromptsNow);
+    };
+    const main = document.createElement("div");
+    main.className = "title";
+    const t = document.createElement("div"); t.textContent = meta.title || key;
+    const k = document.createElement("div"); k.className = "maibot-muted item-key"; k.style.fontSize = "12px"; k.textContent = key;
+    main.append(t, k);
+    row.appendChild(main);
+    wrap.appendChild(row);
+  }
+}
+
+function collectPresetVariables() {
+  // 当前预设里所有提示词声明过的变量并集（用于「其余可用函数」一行）
+  const out = {};
+  const display = PROMPTS_LIB.display || {};
+  for (const key of Object.keys(PROMPTS_LIB.prompts || {})) {
+    const entry = (PROMPTS_LIB.prompts || {})[key] || {};
+    const labels = ((display[key] || {}).variables) || {};
+    for (const v of (entry.variables || [])) {
+      if (!(v in out)) out[v] = labels[v] || v;
+    }
+  }
+  return out;
+}
+
+function collectPresetLabels() {
+  // 全量中文名表：把所有提示词的中文名合并。
+  // 第二行是【跨模板借用】的变量，本轮提示词自己的 meta.variables 里没有它们，
+  // 若只拿本条的标签表，这些标签会全部退化成英文原名。
+  const out = {};
+  const display = PROMPTS_LIB.display || {};
+  for (const key of Object.keys(display)) {
+    const vars = (display[key] || {}).variables || {};
+    for (const v of Object.keys(vars)) {
+      if (!out[v]) out[v] = vars[v];
+    }
+  }
+  return out;
+}
+
+async function selectPrompt(key) {
+  PROMPT_SEL = key;
+  const entry = (PROMPTS_LIB.prompts || {})[key] || {};
+  const meta = (PROMPTS_LIB.display || {})[key] || {};
+  $("promptTitle").textContent = meta.title || key;
+  $("promptKeyLabel").textContent = key;
+  $("promptDesc").textContent = meta.description || entry.description || "";
+  $("promptEditor").value = entry.template || "";
+  // Round 23：两行函数标签。建议使用＝该提示词声明的变量；其余＝同预设里
+  // 其他提示词用到的变量并集（点一下就能跨模板借用，复制到光标处）。
+  const suggested = entry.variables || [];
+  const labels = Object.assign({}, collectPresetLabels(), meta.variables || {});
+  const allVars = Object.assign({}, collectPresetVariables());
+  renderFnChips({
+    primaryId: "promptChipsPrimary",
+    othersId: "promptChipsOthers",
+    variables: allVars,
+    labels: labels,
+    suggested,
+    editorId: "promptEditor",
+  });
+  promptBaseline = $("promptEditor").value;
+  updatePromptSaveBtn();
+  renderPromptList();
+}
+
+$("promptSearch").oninput = () => renderPromptList();
+
+// ── Round 8 B2：编辑器脏状态（保存按钮三态）与切项保护 ──────────
+let promptBaseline = "";
+let personaBaseline = "";
+const promptDirty = () => $("promptEditor").value !== promptBaseline;
+const personaDirty = () => $("personaEditor").value !== personaBaseline;
+function updatePromptSaveBtn() {
+  const b = $("btnPromptsSave"); const d = promptDirty();
+  b.disabled = !d; b.classList.toggle("maibot-button-primary", d);
+  // Round 9：无改动时仍显示"这是保存按钮"，只把原因挂在括号里（此前只写「未修改」会让人以为没有保存按钮）
+  b.textContent = d ? "保存提示词" : "保存提示词（未修改）";
+}
+function updatePersonaSaveBtn() {
+  const b = $("btnPersonaSave"); const d = personaDirty();
+  b.disabled = !d; b.classList.toggle("maibot-button-primary", d);
+  b.textContent = d ? "保存输出词" : "保存输出词（未修改）";
+}
+// Round 23：编辑正文时实时刷新标签高亮（用量少，直接重绘两行即可）
+$("promptEditor").addEventListener("input", () => { updatePromptSaveBtn(); refreshPromptChipHighlight(); });
+$("personaEditor").addEventListener("input", () => { updatePersonaSaveBtn(); refreshPersonaChipHighlight(); });
+
+function refreshPromptChipHighlight() {
+  const used = usedTokens("promptEditor");
+  document.querySelectorAll("#promptChipsPrimary .fn-chip, #promptChipsOthers .fn-chip")
+    .forEach(chip => {
+      const token = ((chip.querySelector(".fn-token") || {}).textContent || "").replace(/[{}]/g, "");
+      chip.classList.toggle("used", used.has(token));
+    });
+}
+
+function refreshPersonaChipHighlight() {
+  const used = usedTokens("personaEditor");
+  document.querySelectorAll("#personaChipsPrimary .fn-chip, #personaChipsOthers .fn-chip")
+    .forEach(chip => {
+      const token = ((chip.querySelector(".fn-token") || {}).textContent || "").replace(/[{}]/g, "");
+      chip.classList.toggle("used", used.has(token));
+    });
+}
+
+let pendingSwitch = null;
+function requestSwitch(isDirty, doSwitch, saveChanges, onAbort) {
+  if (!isDirty()) { void doSwitch(); return; }
+  pendingSwitch = { doSwitch, saveChanges, onAbort };
+  $("switchGuardText").textContent = "有未保存的修改——直接切换会丢失，怎么处理？";
+  $("switchGuard").hidden = false;
+}
+function hideSwitchGuard() { pendingSwitch = null; $("switchGuard").hidden = true; }
+$("sgSave").onclick = async () => {
+  const p = pendingSwitch; hideSwitchGuard(); if (!p) return;
+  try { await p.saveChanges(); } catch (e) { flash(friendlyError(e), true); return; }
+  await p.doSwitch();
+};
+$("sgDiscard").onclick = () => { const p = pendingSwitch; hideSwitchGuard(); if (p) void p.doSwitch(); };
+$("sgCancel").onclick = () => { const p = pendingSwitch; hideSwitchGuard(); if (p && p.onAbort) p.onAbort(); };
+
+async function savePromptsNow() {
+  if (!PROMPT_SEL) return;
+  PROMPTS_LIB.prompts[PROMPT_SEL].template = $("promptEditor").value;
+  // Round 9：把改动写进【当前查看的预设】——服务端按 payload.active 定位，其余预设原样保留
+  await callApi("ts_prompts_save", {
+    kind: "prompts",
+    content: JSON.stringify({ defaults_version: PROMPTS_LIB.defaults_version, prompts: PROMPTS_LIB.prompts, active: PROMPTS_VIEW }),
+  });
+  flash("提示词已保存（预设：" + (PROMPTS_VIEW || "") + "）");
+  await refreshPrompts(PROMPTS_VIEW);
+}
+
+$("btnPromptsSave").onclick = async () => {
+  try { await savePromptsNow(); } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnPromptResetKey").onclick = async () => {
+  if (!PROMPT_SEL) return;
+  try {
+    if (!(await presetsReset({ kind: "prompts", key: PROMPT_SEL, preset: PROMPTS_VIEW }))) return;
+    flash("已恢复该项默认");
+    await refreshPrompts(PROMPTS_VIEW);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnPromptsResetAll").onclick = async () => {
+  try {
+    // Round 10：恢复全部默认只作用于【当前查看的预设】，其余预设保持不动
+    if (!(await presetsReset({ kind: "prompts", preset: PROMPTS_VIEW }))) return;
+    flash("已把预设「" + PROMPTS_VIEW + "」恢复为内置默认");
+    await refreshPrompts(PROMPTS_VIEW);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+// ── Round 8 B1 / Round 9：提示词预设控件 —— 下拉=查看并编辑该预设 ──────
+function renderPromptPresets() {
+  const sel = $("promptPreset"); sel.innerHTML = "";
+  const presets = PROMPTS_LIB.presets || {};
+  for (const name of Object.keys(presets)) {
+    const o = document.createElement("option");
+    o.value = name;
+    // Round 12：每个预设都显式标注启用状态，避免"看起来几套都在启用"
+    o.textContent = name + "（" + presets[name] + " 键）" + (name === PROMPTS_LIB.active ? "（启用中）" : "（未启用）");
+    sel.appendChild(o);
+  }
+  if (PROMPTS_VIEW && presets[PROMPTS_VIEW] !== undefined) sel.value = PROMPTS_VIEW;
+  renderPromptsActiveHint();
+  updatePromptPresetButtons();
+}
+function renderPromptsActiveHint() {
+  const hint = $("promptsActiveHint"); if (!hint) return;
+  const active = PROMPTS_LIB.active || "";
+  hint.textContent = PROMPTS_VIEW && PROMPTS_VIEW !== active
+    ? "当前启用：" + active + " · 正在查看：" + PROMPTS_VIEW + "（未启用）"
+    : "当前启用：" + active;
+}
+function updatePromptPresetButtons() {
+  const name = $("promptPreset").value || PROMPTS_VIEW;
+  const a = $("btnPromptPresetActivate"), r = $("btnPromptPresetRename"), d = $("btnPromptPresetDelete");
+  const viewing = !!name && name === PROMPTS_VIEW;
+  const isActive = !name || name === PROMPTS_LIB.active;
+  // Round 10（用户规则）：唯一硬保护是"启用中的那套不能删"，其余任意操作都允许
+  a.disabled = !viewing || isActive;
+  r.disabled = !viewing;
+  d.disabled = !viewing || isActive;
+  a.title = !viewing ? "先在下拉里选中该预设" : (isActive ? "该预设已在启用中" : "把「" + name + "」设为 AI 实际使用的版本");
+  r.title = !viewing ? "先在下拉里选中该预设" : "把「" + name + "」改名（启用中的也可改，指针会跟着走）";
+  d.title = !viewing ? "先在下拉里选中该预设" : (isActive ? "启用中的预设不可删除，请先启用别的" : "删除预设「" + name + "」");
+}
+// ── Round 10：预设操作的结构化拒绝（服务端 HTTP 200 + {done:false, reason}）──
+// 预期内的拒绝（删启用项、还原自定义组、重名等）不再变成 502「插件 API 执行失败」，
+// 而是把中文原因直接弹给用户。
+async function presetOp(kind, op, name, newName) {
+  const args = { kind, op, name };
+  if (newName) args.new_name = newName;
+  const r = await callApi("ts_preset_op", args);
+  if (r && r.done === false) { flash(r.reason || "操作被拒绝", true); return null; }
+  return r;
+}
+async function presetsReset(args) {
+  const r = await callApi("ts_prompts_reset", args);
+  // 注意：该端点的成功/拒绝键是 reset（对称于 ts_preset_op 的 done）
+  if (r && (r.done === false || r.reset === false)) { flash(r.reason || "操作被拒绝", true); return null; }
+  return r;
+}
+
+$("promptPreset").onchange = () => {
+  const name = $("promptPreset").value;
+  if (!name || name === PROMPTS_VIEW) { updatePromptPresetButtons(); return; }
+  requestSwitch(promptDirty,
+    async () => { await refreshPrompts(name); },
+    savePromptsNow,
+    () => { $("promptPreset").value = PROMPTS_VIEW; updatePromptPresetButtons(); });
+};
+$("btnPromptPresetActivate").onclick = () => {
+  const name = PROMPTS_VIEW; if (!name) return;
+  const go = async () => {
+    try {
+      if (!(await presetOp("prompts", "activate", name))) return;
+      flash("已启用预设「" + name + "」");
+      await refreshPrompts(name);
+    } catch (e) { flash(friendlyError(e), true); }
+  };
+  requestSwitch(promptDirty, go, savePromptsNow);
+};
+$("btnPromptPresetCreate").onclick = async () => {
+  const name = ($("newPromptPresetName").value || "").trim();
+  if (!name) { flash("先填写新预设名", true); return; }
+  try {
+    if (!(await presetOp("prompts", "create", name))) return;
+    $("newPromptPresetName").value = "";
+    flash("已创建预设「" + name + "」（复制自当前预设），可直接编辑");
+    await refreshPrompts(name);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+$("btnPromptPresetRename").onclick = async () => {
+  const old = PROMPTS_VIEW;
+  const name = ($("newPromptPresetName").value || "").trim();
+  if (!old) return;
+  if (!name) { flash("先在上面的输入框填写新名称", true); return; }
+  if (name === old) { flash("新名称和当前一样", true); return; }
+  try {
+    if (!(await presetOp("prompts", "rename", old, name))) return;
+    $("newPromptPresetName").value = "";
+    flash("预设已改名为「" + name + "」");
+    await refreshPrompts(name);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+$("btnPromptPresetDelete").onclick = async () => {
+  const name = PROMPTS_VIEW; if (!name) return;
+  try {
+    if (!(await presetOp("prompts", "delete", name))) return;
+    flash("已删除预设「" + name + "」");
+    PROMPT_SEL = null;
+    await refreshPrompts();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+// ── 人设输出词（组 → 键列表 → 单键编辑；fallbacks 独立区块）──
+async function refreshPersona() {
+  try {
+    PERSONA_DATA = await callApi("ts_persona_get");
+    renderPersonaGroups();
+    renderPersonaGroupControls();
+    renderHostProfiles();
+    renderFallbacks();
+    const groups = Object.keys(PERSONA_DATA.data.personas || {});
+    if (!PERSONA_SEL || !groups.includes(PERSONA_SEL.group)) {
+      await selectPersonaKey(groups[0], firstKeyOf(groups[0]));
+    } else {
+      await selectPersonaKey(PERSONA_SEL.group, PERSONA_SEL.key);
+    }
+  } catch (e) { flash(friendlyError(e), true); }
+}
+function personaSection(group) {
+  const section = { ...PERSONA_DATA.data.personas[group] };
+  for (const [key, text] of Object.entries(PERSONA_DATA.live_defaults || {})) {
+    if (!String(section[key] ?? "").trim()) section[key] = text;
+  }
+  return section;
+}
+function firstKeyOf(group) {
+  return Object.keys(personaSection(group)).sort()[0] || "";
+}
+function personaDisplayOf(key) {
+  const display = PERSONA_DATA.display || {};
+  return display[key] || {};
+}
+
+function renderPersonaGroups() {
+  const selEl = $("personaGroup"); selEl.innerHTML = "";
+  const active = PERSONA_DATA.active;
+  for (const group of Object.keys(PERSONA_DATA.data.personas || {})) {
+    const o = document.createElement("option");
+    o.value = group;
+    // Round 12：每个组都显式标注启用状态，避免"看起来三组都在启用"
+    o.textContent = group + (group === active ? "（启用中）" : "（未启用）");
+    selEl.appendChild(o);
+  }
+  if (PERSONA_SEL) selEl.value = PERSONA_SEL.group;
+}
+
+// Round 8 B1/B3：启用组切换走 config.toml（长期生效）；内置组不可删
+function renderPersonaGroupControls() {
+  const active = PERSONA_DATA.active;
+  const viewing0 = PERSONA_SEL && PERSONA_SEL.group;
+  // Round 12：明确区分"启用中"与"正在查看"，避免误以为多组同时生效
+  $("personaActiveHint").textContent = viewing0 && viewing0 !== active
+    ? "当前启用：" + active + " · 正在查看：" + viewing0 + "（未启用）"
+    : "当前启用：" + active + "（启用 = 写入插件配置，长期生效）";
+  const viewing = PERSONA_SEL && PERSONA_SEL.group;
+  // Round 10（用户规则）：唯一硬保护是"启用中的那组不能删"，其余任意操作都允许
+  const va = !viewing || viewing === active;
+  $("btnPersonaGroupActivate").disabled = va;
+  $("btnPersonaGroupRename").disabled = !viewing;
+  $("btnPersonaGroupDelete").disabled = !viewing || viewing === active;
+  $("btnPersonaGroupActivate").title = !viewing ? "先在组下拉里选中一个组"
+    : (va ? "该组已在启用中" : "把「" + viewing + "」设为主持用组（写入插件配置，自动热更新）");
+  $("btnPersonaGroupRename").title = !viewing ? "先在组下拉里选中一个组"
+    : "把「" + viewing + "」改名（启用中的也可改，配置指针会跟着走）";
+  $("btnPersonaGroupDelete").title = !viewing ? "先在组下拉里选中一个组"
+    : (viewing === active ? "启用中的组不可删除，请先启用别的" : "删除组「" + viewing + "」");
+}
+$("btnPersonaGroupActivate").onclick = () => {
+  // Round 14.1：以【下拉里显示的那一组】为准。原来读 PERSONA_SEL.group——
+  // 若有未保存改动，"切换被守卫拦下"时下拉已显示新组而 PERSONA_SEL 还是旧组，
+  // 点启用会静默把【上一组】再写一遍（真机日志里只看到一次无变化的配置写入）。
+  const group = $("personaGroup").value || (PERSONA_SEL && PERSONA_SEL.group); if (!group) return;
+  const go = async () => {
+    try {
+      const res = await presetOp("persona", "activate", group);
+      if (!res) return;
+      // 用服务端返回的 active 立刻回写并重绘，不等下一轮查询（消除"点了没反应"的窗口）
+      if (PERSONA_DATA && res.active) PERSONA_DATA.active = res.active;
+      renderPersonaGroups();
+      renderPersonaGroupControls();
+      flash("已写入配置，启用组切换为「" + group + "」（插件自动热更新，数秒内生效）");
+      await refreshPersona();
+    } catch (e) { flash(friendlyError(e), true); }
+  };
+  requestSwitch(personaDirty, go, savePersonaNow);
+};
+$("btnPersonaGroupDelete").onclick = async () => {
+  const group = PERSONA_SEL && PERSONA_SEL.group; if (!group) return;
+  try {
+    if (!(await presetOp("persona", "delete", group))) return;
+    flash("已删除组「" + group + "」");
+    PERSONA_SEL = null;
+    await refreshPersona();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+function renderPersonaList() {
+  const wrap = $("personaList"); wrap.innerHTML = "";
+  const group = PERSONA_SEL && PERSONA_SEL.group;
+  const section = personaSection(group);
+  for (const key of Object.keys(section).sort()) {
+    const meta = personaDisplayOf(key);
+    const row = document.createElement("div");
+    row.className = "list-row" + (PERSONA_SEL && PERSONA_SEL.key === key ? " selected" : "");
+    row.style.cursor = "pointer";
+    const main = document.createElement("div");
+    main.className = "title";
+    const t = document.createElement("div"); t.textContent = meta.title || key;
+    const k = document.createElement("div"); k.className = "maibot-muted item-key"; k.style.fontSize = "12px";
+    k.textContent = meta.length ? "推荐 " + meta.length + " 字 · " + key : key;
+    main.append(t, k);
+    row.appendChild(main);
+    row.onclick = () => {
+      if (PERSONA_SEL && PERSONA_SEL.key === key) return;
+      requestSwitch(personaDirty, async () => { await selectPersonaKey(group, key); }, savePersonaNow);
+    };
+    wrap.appendChild(row);
+  }
+}
+
+async function selectPersonaKey(group, key) {
+  if (!group || !key) return;
+  PERSONA_SEL = { group, key };
+  $("personaGroup").value = group;
+  const meta = personaDisplayOf(key);
+  $("personaTitle").textContent = meta.title || key;
+  $("personaKeyLabel").textContent = group + " · " + key;
+  const section = personaSection(group);
+  $("editLiveHelp").disabled = !section.live_help;
+  const inherited = PERSONA_DATA.live_defaults?.[key] && !String(PERSONA_DATA.data.personas[group]?.[key] ?? "").trim();
+  $("personaDesc").textContent = (meta.description || "") + (inherited ? " 当前沿用默认文案，保存后仅对本组生效。" : "");
+  $("personaEditor").value = String(section[key] ?? "");
+  // Round 23：两行函数标签。第一行＝本条实际用到的占位符；第二行＝该组
+  // 其他键用到的占位符并集（可跨键借用）。标签中文名由服务端 variable_labels 下发。
+  const labels = (PERSONA_DATA || {}).variable_labels || {};
+  const groupVars = {};
+  for (const k of Object.keys(section)) {
+    for (const v of personaVarsOf(group, k)) {
+      if (!(v in groupVars)) groupVars[v] = labels[v] || v;
+    }
+  }
+  renderFnChips({
+    primaryId: "personaChipsPrimary",
+    othersId: "personaChipsOthers",
+    variables: groupVars,
+    labels,
+    suggested: personaVarsOf(group, key),
+    editorId: "personaEditor",
+  });
+  personaBaseline = $("personaEditor").value;
+  updatePersonaSaveBtn();
+  renderPersonaList();
+  // 切换人设组后同步更新启用状态。
+  // 这里原来只刷新编辑器，不刷新「启用此组/删除此组/提示行」。
+  // 于是从启用组切到别的组之后：按钮仍是禁用态（还带着"该组已在启用中"的旧 title），
+  // 提示行仍写「当前启用：<旧组>」——用户既点不动启用，又以为系统还说旧组在启用中。
+  // 每次切换都必须重算这三个控件（它们只依赖 PERSONA_SEL.group 与 PERSONA_DATA.active）。
+  renderPersonaGroupControls();
+}
+function personaVarsOf(group, key) {
+  // 占位符从模板文本提取 {var}（提示词的 {{ }} 转义与本页无关）
+  const text = String(personaSection(group)[key] ?? "");
+  const out = [];
+  const re = /\{([a-zA-Z_]\w*)\}/g;
+  let m;
+  while ((m = re.exec(text)) !== null) { if (!out.includes(m[1])) out.push(m[1]); }
+  return out;
+}
+
+function focusLiveEditor(kind) {
+  const editor = $(kind + "Editor");
+  $(kind + "List").querySelector(".selected")?.scrollIntoView({ block: "nearest" });
+  editor.closest(".maibot-card").scrollIntoView({ block: "nearest" });
+  editor.focus({ preventScroll: true });
+}
+$("editLivePrompt").onclick = () => {
+  const open = async () => {
+    $("promptSearch").value = "";
+    if (PROMPT_SEL !== "puzzle_live") await selectPrompt("puzzle_live");
+    else renderPromptList();
+    focusLiveEditor("prompt");
+  };
+  requestSwitch(() => PROMPT_SEL !== "puzzle_live" && promptDirty(), open, savePromptsNow);
+};
+$("editLiveHelp").onclick = () => {
+  if (!PERSONA_SEL) return;
+  const group = PERSONA_SEL.group;
+  requestSwitch(() => PERSONA_SEL.key !== "live_help" && personaDirty(), async () => {
+    if (PERSONA_SEL.key !== "live_help") await selectPersonaKey(group, "live_help");
+    focusLiveEditor("persona");
+  }, savePersonaNow);
+};
+
+$("personaGroup").onchange = () => {
+  const group = $("personaGroup").value;
+  if (!group || (PERSONA_SEL && PERSONA_SEL.group === group)) return;
+  requestSwitch(personaDirty,
+    async () => { await selectPersonaKey(group, firstKeyOf(group)); },
+    savePersonaNow,
+    // Round 9：取消时下拉回弹，否则会出现"界面显示新组、保存却写进旧组"的错位
+    () => { $("personaGroup").value = PERSONA_SEL ? PERSONA_SEL.group : ""; });
+};
+
+async function savePersonaNow() {
+  if (!PERSONA_SEL) return;
+  const group = PERSONA_SEL.group;
+  PERSONA_DATA.data.personas[group][PERSONA_SEL.key] = $("personaEditor").value;
+  await callApi("ts_prompts_save", { kind: "persona", content: JSON.stringify(PERSONA_DATA.data) });
+  flash("人设输出词已保存（组：" + group + "）");
+  await refreshPersona();
+}
+
+$("btnPersonaSave").onclick = async () => {
+  try { await savePersonaNow(); } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnPersonaNewGroup").onclick = async () => {
+  const name = ($("newGroupName").value || "").trim();
+  if (!name) { flash("先填写新组名", true); return; }
+  try {
+    // Round 8 B1：建组走后端统一操作（复制当前启用组），持久化由服务端完成
+    if (!(await presetOp("persona", "create", name))) return;
+    flash("已创建组「" + name + "」（复制自当前启用组）；点「启用此组」可长期切换到它");
+    $("newGroupName").value = "";
+    await refreshPersona();
+    const nk = firstKeyOf(name);            // Round 10：新建后自动切到该组
+    if (nk) await selectPersonaKey(name, nk);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnPersonaGroupRename").onclick = async () => {
+  const old = PERSONA_SEL && PERSONA_SEL.group;
+  const name = ($("newGroupName").value || "").trim();
+  if (!old) return;
+  if (!name) { flash("先在上面的输入框填写新名称", true); return; }
+  if (name === old) { flash("新名称和当前一样", true); return; }
+  try {
+    if (!(await presetOp("persona", "rename", old, name))) return;
+    $("newGroupName").value = "";
+    flash("已把组「" + old + "」改名为「" + name + "」");
+    await refreshPersona();
+    const nk = firstKeyOf(name);
+    if (nk) await selectPersonaKey(name, nk);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnPersonaResetKey").onclick = async () => {
+  if (!PERSONA_SEL) return;
+  try {
+    if (!(await presetsReset({ kind: "persona", group: PERSONA_SEL.group, key: PERSONA_SEL.key }))) return;
+    flash("已恢复该项默认");
+    await refreshPersona();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+$("btnPersonaResetAll").onclick = async () => {
+  try {
+    // Round 10：恢复全部默认只作用于【当前查看的组】
+    const grp = (PERSONA_SEL && PERSONA_SEL.group) || PERSONA_DATA.active || "default";
+    if (!(await presetsReset({ kind: "persona", group: grp }))) return;
+    flash("已把输出词组「" + grp + "」恢复为内置默认");
+    await refreshPersona();
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+function renderFallbacks() {
+  const wrap = $("fallbackList"); wrap.innerHTML = "";
+  const fb = PERSONA_DATA.data.fallbacks || {};
+  for (const key of Object.keys(fb).sort()) {
+    const meta = personaDisplayOf(key);
+    const label = document.createElement("div");
+    label.className = "maibot-muted";
+    label.textContent = (meta.title || key) + "（" + key + "）";
+    const ta = document.createElement("textarea");
+    ta.className = "maibot-input";
+    ta.dataset.fbKey = key;
+    ta.value = String(fb[key] ?? "");
+    wrap.append(label, ta);
+  }
+}
+
+$("btnFallbackSave").onclick = async () => {
+  try {
+    document.querySelectorAll("#fallbackList textarea").forEach(ta => {
+      PERSONA_DATA.data.fallbacks[ta.dataset.fbKey] = ta.value;
+    });
+    await callApi("ts_prompts_save", { kind: "persona", content: JSON.stringify(PERSONA_DATA.data) });
+    flash("兜底文案已保存");
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+// ── 人设一键生成（B4：从 MaiBot 人设带出；手填保留；走同一生成状态机）──
+function renderHostProfiles() {
+  const host = PERSONA_DATA.host || {};
+  const selEl = $("hostProfile"); selEl.innerHTML = "";
+  if (!host.available) {
+    $("hostPersonaHint").textContent = host.reason
+      ? "MaiBot 人设不可用（" + host.reason + "），可手填"
+      : "MaiBot 人设不可用，可手填";
+    selEl.disabled = true;
+    return;
+  }
+  selEl.disabled = false;
+  const current = host.current || {};
+  const blank = document.createElement("option");
+  blank.value = ""; blank.textContent = "选择一个人设…";
+  selEl.appendChild(blank);
+  for (const p of host.profiles || []) {
+    const o = document.createElement("option");
+    o.value = p.name;
+    o.textContent = p.name + (current.name && p.name === current.name ? "（当前生效）" : "");
+    selEl.appendChild(o);
+  }
+  $("hostPersonaHint").textContent = "";
+}
+
+$("hostProfile").onchange = () => {
+  const host = PERSONA_DATA && PERSONA_DATA.host;
+  if (!host || !host.available) return;
+  const name = $("hostProfile").value;
+  if (!name) return;
+  const profile = (host.profiles || []).find(p => p.name === name) || {};
+  const current = host.current || {};
+  const full = name === current.name ? current : null;
+  $("genPersonaName").value = name;
+  $("genPersonaDesc").value = [full ? full.personality : profile.summary, full ? full.behavior_style : "", full ? full.reply_style : ""]
+    .filter(Boolean).join("；");
+  flash("已带出人设信息，可再手改");
+};
+
+$("btnPersonaGen").onclick = () => {
+  const name = $("genPersonaName").value.trim();
+  const desc = $("genPersonaDesc").value.trim();
+  if (!name || !desc) { flash("先填写人设名称与描述（或从 MaiBot 人设带出）", true); return; }
+  // Round 8 A3：以选中的输出词组的【内置原版】为结构基础做防偏离改写
+  const baseGroup = PERSONA_SEL && PERSONA_SEL.group ? PERSONA_SEL.group : "";
+  void startGenTask("persona", { persona_name: name, persona_desc: desc, base_group: baseGroup });
+};
+
+$("btnPersonaDraftApply").onclick = async () => {
+  // 应用会覆盖当前组的同名键（按钮 title 已注明）；落内存后由用户点保存持久化
+  if (genTask.kind !== "persona" || !genTask.result) return;
+  if (!PERSONA_SEL) { flash("先在上方选择一个输出词组", true); return; }
+  try {
+    const draft = genTask.result;
+    const group = PERSONA_SEL.group;
+    PERSONA_DATA.data.personas[group] = { ...(PERSONA_DATA.data.personas[group] || {}), ...draft };
+    await callApi("ts_prompts_save", { kind: "persona", content: JSON.stringify(PERSONA_DATA.data) });
+    flash("草稿已填入组「" + group + "」并保存");
+    await refreshPersona();
+  } catch (e) { flash("填入失败：" + friendlyError(e), true); }
+};
+
+// ── API 设置 ──
+async function refreshApi() {
+  try {
+    const api = await callApi("ts_api_get");
+    $("dProvider").value = api.decision.provider; $("dBaseUrl").value = api.decision.base_url;
+    $("dApiKey").value = ""; $("dApiKey").placeholder = api.decision.api_key_masked ? "已配置（" + api.decision.api_key_masked + "）·留空保留" : "未配置";
+    $("dModel").value = api.decision.model; $("dTimeout").value = api.decision.timeout_ms;
+    $("dProxy").value = "";
+    $("dProxy").placeholder = api.decision.has_proxy ? "已配置，留空保留，填 direct 取消" : "留空直连";
+    $("dConfirm").value = api.decision.confirm_threshold;
+    $("dMinConf").value = api.decision.min_confidence;
+    $("dEscalate").value = api.decision.escalate_to_llm ? "1" : "0";
+    $("dSelfReview").value = api.decision.self_review ? "1" : "0";
+    $("dTruth").value = api.decision.fallback_state_truth;
+    $("dJudgeOverride").value = api.decision.judge_llm_override ? "1" : "0";
+    $("dJudgeTask").value = api.decision.judge_llm_task_name || "";
+    $("dJudgeModel").value = api.decision.judge_llm_model_name || "";
+    renderJudgeEffective(api.decision.judge_llm_effective || {});
+    $("lTask").value = api.llm.task_name; $("lModel").value = api.llm.model_name;
+    $("lTemp").value = api.llm.temperature ?? ""; $("lTokens").value = api.llm.max_tokens;
+  } catch (e) { flash(friendlyError(e), true); }
+}
+// Round 26：判定模型的实际生效组合（只读回显）——用户改开关/两项后立即能看到
+// 最终会用哪个模型，不必先保存再回读（保存要走宿主热更新，反馈有数秒延迟）。
+function renderJudgeEffective(eff) {
+  const task = eff.task_name || "（未设置）";
+  const model = eff.model_name || "（任务默认）";
+  $("dJudgeEffective").value = model + "  ·  任务 " + task;
+}
+function recomputeJudgeEffective() {
+  const on = $("dJudgeOverride").value === "1";
+  renderJudgeEffective({
+    task_name: on && $("dJudgeTask").value.trim() ? $("dJudgeTask").value.trim() : $("lTask").value.trim(),
+    model_name: on && $("dJudgeModel").value.trim() ? $("dJudgeModel").value.trim() : $("lModel").value.trim(),
+  });
+}
+["dJudgeOverride", "dJudgeTask", "dJudgeModel", "lTask", "lModel"].forEach(id => {
+  const el = $(id);
+  if (el) el.addEventListener(el.tagName === "SELECT" ? "change" : "input", recomputeJudgeEffective);
+});
+
+// Round 8 B4：保存（长期生效）两段式确认——单击进入待确认态，2 秒内再点才真正写入
+let apiSaveArmed = null;
+function apiSaveReset(btn) {
+  if (apiSaveArmed) { clearTimeout(apiSaveArmed); apiSaveArmed = null; }
+  btn.classList.remove("maibot-button-danger");
+  btn.textContent = "保存（长期生效）";
+}
+$("btnApiSave").onclick = async () => {
+  const btn = $("btnApiSave");
+  if (!apiSaveArmed) {
+    btn.classList.add("maibot-button-danger");
+    btn.textContent = "确认保存？（2 秒内再点一次）";
+    apiSaveArmed = setTimeout(() => apiSaveReset(btn), 2000);
+    return;
+  }
+  apiSaveReset(btn);
+  try {
+    // temperature 是可留空字符串（Round 6 裁决）：空串=不传参；非法数值由服务端按未设置处理；
+    // api_key 留空 = 保留 config.toml 现值（服务端同语义）
+    const payload = {
+      decision: {
+        provider: $("dProvider").value, base_url: $("dBaseUrl").value, api_key: $("dApiKey").value,
+        model: $("dModel").value.trim(), timeout_ms: Number($("dTimeout").value),
+        confirm_threshold: Number($("dConfirm").value), fallback_state_truth: $("dTruth").value,
+        min_confidence: Number($("dMinConf").value),
+        escalate_to_llm: $("dEscalate").value === "1",
+        self_review: $("dSelfReview").value === "1",
+        judge_llm_override: $("dJudgeOverride").value === "1",
+        judge_llm_task_name: $("dJudgeTask").value.trim(),
+        judge_llm_model_name: $("dJudgeModel").value.trim(),
+      },
+      llm: {
+        task_name: $("lTask").value, model_name: $("lModel").value,
+        temperature: $("lTemp").value.trim(), max_tokens: Number($("lTokens").value),
+      },
+    };
+    const proxy = $("dProxy").value.trim();
+    if (proxy) payload.decision.proxy_url = proxy === "direct" ? "" : proxy;
+    const result = await callApi("ts_api_save_persistent", { payload_json: JSON.stringify(payload) });
+    if (!result.saved) { flash(result.reason || "保存失败，请检查配置", true); return; }
+    $("dApiKey").value = "";
+    $("dProxy").value = "";
+    // Round 8 实测：写盘成功 ≠ 内存已更新——宿主热更新有数秒延迟，立刻回读会拿到旧值。
+    // 按钮进入「正在热更新」中间态，延迟后再回读渲染，避免"点了没反应/值没变"的错觉。
+    btn.disabled = true;
+    btn.textContent = "正在热更新…（约需数秒）";
+    flash("已写入 config.toml（长期生效），正在热更新…（约需数秒）");
+    setTimeout(() => {
+      btn.disabled = false;
+      apiSaveReset(btn);
+      void refreshApi();
+    }, 6000);
+  } catch (e) { flash(friendlyError(e), true); }
+};
+$("btnApiCheck").onclick = async () => {
+  try { const r = await callApi("ts_api_check"); $("apiCheckOut").textContent = r.ok ? "✅ 配置自检通过" : "⚠️ 问题：\n" + r.issues.join("\n"); }
+  catch (e) { flash(friendlyError(e), true); }
+};
+
+// ── 状态与日志 ──
+async function refreshGroups() {
+  try {
+    const data = await callApi("ts_groups");
+    const tbody = $("groupTable").querySelector("tbody"); tbody.innerHTML = "";
+    const selEl = $("logGroup"); const prev = selEl.value; selEl.innerHTML = "";
+    const blank = document.createElement("option"); blank.value = ""; blank.textContent = "选择群号";
+    selEl.appendChild(blank);
+    (data.groups || []).forEach(g => {
+      const tr = document.createElement("tr");
+      const badge = g.in_game ? "游戏中" + (g.cleared ? "·已通关" : "") : "空闲";
+      tr.innerHTML = `<td></td><td>${g.folder_no ?? "-"}</td>
+        <td><span class="maibot-badge">${badge}</span></td>
+        <td>${g.puzzle_no ?? "-"}</td>
+        <td>${(g.confirmed_clues || []).length} 条已确认</td>
+        <td><button class="maibot-button maibot-button-danger" data-reset="${g.group_id}">复位</button></td>`;
+      tr.children[0].textContent = g.group_id;
+      tbody.appendChild(tr);
+      const o = document.createElement("option");
+      o.value = g.group_id; o.textContent = g.group_id;
+      selEl.appendChild(o);
+    });
+    if (prev) selEl.value = prev;
+  } catch (e) { flash(friendlyError(e), true); }
+}
+$("groupTable").addEventListener("click", async e => {
+  const gid = e.target.dataset.reset;
+  if (gid) {
+    try { await callApi("ts_group_reset", { group_id: gid }); await refreshGroups(); }
+    catch (e2) { flash(friendlyError(e2), true); }
+  }
+});
+$("btnRefreshGroups").onclick = refreshGroups;
+// 批 D #12：日志已三合一，逐条渲染成可读单行（原始 JSON 塞在行尾，方便复制排查）。
+// 判定记录展示 反应/置信/线索/耗时/token；玩家记录展示 昵称+原话。
+// 页面规范：不得使用 emoji 图标（宿主设计令牌要求 SVG/文字），这里用文字标记。
+const LOG_REACTION_LABEL = { up: "是", down: "不是", wiggle: "是也不是",
+                             fist: "无关", question: "口误" };
+function formatLogRecord(r) {
+  const time = r.at || r.ts || "";
+  const who = r.nickname || r.user_id || "";
+  if (r.event === "judge") {
+    const bits = [
+      LOG_REACTION_LABEL[r.reaction] || r.reaction || "?",
+      r.star ? "[线索]" : "",
+      r.reaction_confidence != null ? `置信=${Number(r.reaction_confidence).toFixed(2)}` : "",
+      r.newly_confirmed ? `新线索+${r.newly_confirmed}` : "",
+      r.elapsed_ms != null ? `${r.elapsed_ms}ms` : "",
+      r.prompt_tokens ? `tok=${r.prompt_tokens}` : "",
+      r.cache_hit_tokens ? `缓存=${r.cache_hit_tokens}` : "",
+      r.error_kind ? `错误=${r.error_kind}` : "",
+      r.escalated ? "升级" : "",
+      r.self_reviewed ? "复核" : "",
+    ].filter(Boolean);
+    return `${time} [判定] ${bits.join(" · ")}\n    ${JSON.stringify(r)}`;
+  }
+  const tag = r.event === "cmd" ? `指令:${r.command || ""}` : "提问";
+  const game = r.in_game ? "" : "（局外）";
+  return `${time} [${tag}${game}] ${who}: ${r.text || ""}\n    ${JSON.stringify(r)}`;
+}
+$("btnLogs").onclick = async () => {
+  const gid = $("logGroup").value.trim();
+  if (!gid) { flash("先选择群号", true); return; }
+  try {
+    const r = await callApi("ts_logs_get", {
+      group_id: gid,
+      kind: $("logKind").value,
+      limit: Number($("logLimit").value) || 100,
+    });
+    const records = r.records || [];
+    $("logOut").textContent = records.length
+      ? records.map(formatLogRecord).join("\n")
+      : "（无记录）";
+  } catch (e) { flash(friendlyError(e), true); }
+};
+
+// ── 启动：主动拉一次全量数据 ──
+// ⚠️ 必须串行（真机 P0）：前端 SDK pending≥2 即熔断，任何多路刷新一律逐个 await；
+// 经典 <script> 无顶层 await，用 async IIFE 包裹。
+(async () => {
+  // 恰好 6 个 invoke：overview → bank → prompts → persona → api → groups（验收口径）
+  for (const f of [refreshOverview, refreshBank, refreshPrompts, refreshPersona, refreshApi, refreshGroups]) {
+    await f();
+  }
+  renderGenUI();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,156 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["custom_pages", "structured_arguments"],
+  "pages": [
+    {
+      "id": "manage",
+      "title": "海龟汤管理",
+      "mode": "custom",
+      "entry": "webui/index.html",
+      "layout": "viewport",
+      "queries": {
+        "ts_overview": { "api": "ts_overview", "parameters": {} },
+        "ts_bank_get": { "api": "ts_bank_get", "parameters": {} },
+        "ts_prompts_get": {
+          "api": "ts_prompts_get",
+          "parameters": {
+            "preset": { "type": "string" }
+          }
+        },
+        "ts_persona_get": { "api": "ts_persona_get", "parameters": {} },
+        "ts_api_get": { "api": "ts_api_get", "parameters": {} },
+        "ts_api_check": { "api": "ts_api_check", "parameters": {} },
+        "ts_groups": { "api": "ts_groups", "parameters": {} },
+        "ts_logs_get": {
+          "api": "ts_logs_get",
+          "parameters": {
+            "group_id": { "type": "string", "required": true },
+            "limit": { "type": "integer" },
+            "kind": { "type": "string" }
+          }
+        },
+        "ts_task_get": {
+          "api": "ts_task_get",
+          "parameters": { "task_id": { "type": "string", "required": true } }
+        },
+        "ts_export": { "api": "ts_export", "parameters": {} }
+      },
+      "actions": {
+        "ts_folder_save": {
+          "api": "ts_folder_save",
+          "parameters": {
+            "no": { "type": "integer" },
+            "expected_revision": { "type": "string" },
+            "title": { "type": "string", "required": true },
+            "background": { "type": "string" },
+            "world_rules": { "type": "string" }
+          }
+        },
+        "ts_folder_delete": {
+          "api": "ts_folder_delete",
+          "confirmation": "确定删除该题册？将连带删除其中全部题目，此操作不可撤销。",
+          "parameters": { "no": { "type": "integer", "required": true } }
+        },
+        "ts_puzzle_save": {
+          "api": "ts_puzzle_save",
+          "parameters": {
+            "folder_no": { "type": "integer", "required": true },
+            "puzzle_no": { "type": "integer" },
+            "expected_puzzle_id": { "type": "string" },
+            "expected_revision": { "type": "string" },
+            "data_json": { "type": "string", "required": true, "max_length": 65536 }
+          }
+        },
+        "ts_puzzle_delete": {
+          "api": "ts_puzzle_delete",
+          "confirmation": "确定删除该题目？此操作不可撤销。",
+          "parameters": {
+            "folder_no": { "type": "integer", "required": true },
+            "puzzle_no": { "type": "integer", "required": true }
+          }
+        },
+        "ts_batch_delete": {
+          "api": "ts_batch_delete",
+          "confirmation": "确定删除选中的题册/题目？此操作不可撤销。",
+          "parameters": {
+            "kind": { "type": "string", "required": true },
+            "expected_revision": { "type": "string" },
+            "items_json": { "type": "string", "required": true, "max_length": 65536 }
+          }
+        },
+        "ts_puzzle_generate": {
+          "api": "ts_puzzle_generate",
+          "parameters": {
+            "raw_text": { "type": "string", "required": true, "max_length": 65536 },
+            "folder_no": { "type": "integer" },
+            "answer_is_raw": { "type": "boolean" }
+          }
+        },
+        "ts_field_generate": {
+          "api": "ts_field_generate",
+          "parameters": {
+            "folder_no": { "type": "integer", "required": true },
+            "puzzle_no": { "type": "integer", "required": true },
+            "field": { "type": "string", "required": true }
+          }
+        },
+        "ts_persona_gen": {
+          "api": "ts_persona_gen",
+          "parameters": {
+            "persona_name": { "type": "string", "required": true },
+            "persona_desc": { "type": "string", "required": true, "max_length": 65536 },
+            "base_group": { "type": "string" }
+          }
+        },
+        "ts_prompts_save": {
+          "api": "ts_prompts_save",
+          "parameters": {
+            "kind": { "type": "string", "required": true },
+            "content": { "type": "string", "required": true, "max_length": 65536 }
+          }
+        },
+        "ts_preset_op": {
+          "api": "ts_preset_op",
+          "parameters": {
+            "kind": { "type": "string", "required": true },
+            "op": { "type": "string", "required": true },
+            "name": { "type": "string" },
+            "new_name": { "type": "string" }
+          }
+        },
+        "ts_api_save_persistent": {
+          "api": "ts_api_save_persistent",
+          "parameters": {
+            "payload_json": { "type": "string", "required": true, "max_length": 65536 }
+          }
+        },
+        "ts_prompts_reset": {
+          "api": "ts_prompts_reset",
+          "confirmation": "确定恢复默认？将覆盖当前内容（恢复为内置版本）。",
+          "parameters": {
+            "kind": { "type": "string", "required": true },
+            "group": { "type": "string" },
+            "key": { "type": "string" },
+            "preset": { "type": "string" }
+          }
+        },
+        "ts_api_save": {
+          "api": "ts_api_save",
+          "parameters": {
+            "decision_json": { "type": "string", "required": true, "max_length": 65536 },
+            "llm_json": { "type": "string", "required": true, "max_length": 65536 }
+          }
+        },
+        "ts_group_reset": {
+          "api": "ts_group_reset",
+          "confirmation": "确定强制复位该群游戏状态？不播报答案，正在进行的一局将被丢弃。",
+          "parameters": { "group_id": { "type": "string", "required": true } }
+        },
+        "ts_import": {
+          "api": "ts_import",
+          "parameters": { "content": { "type": "string", "required": true, "max_length": 65536 } }
+        }
+      }
+    }
+  ]
+}
