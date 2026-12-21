@@ -77,7 +77,9 @@ class LiveDiversity:
 
 class LiveGames:
     def __init__(self, bank: PuzzleBank, sessions: SessionStore, pipeline: LlmPipeline,
-                 send: Callable[..., Awaitable[None]], logger: Any, *, enabled: bool) -> None:
+                 send: Callable[..., Awaitable[None]], logger: Any, *, enabled: bool,
+                 record: Callable[[str, str], None] | None = None) -> None:
+        self._record = record
         self._bank = bank
         self._sessions = sessions
         self._pipeline = pipeline
@@ -112,7 +114,7 @@ class LiveGames:
         }, ensure_ascii=False)
 
     async def start(self, group_id: str, state: GroupState, message_id: Any = None) -> tuple[str, dict[str, Any]]:
-        folder_no = state.folder_no or 0
+        folder_no = state.selected_folder_no(self._bank)
         folder = self._bank.get_folder(folder_no)
         if folder is None or not state.matches_selection(folder):
             raise TemplateError("folder_not_selected")
@@ -158,6 +160,8 @@ class LiveGames:
             puzzle.puzzle_id = self._bank.new_puzzle_id()
             live = LiveRound(puzzle, theme, ref(folder))
             await self._sessions.begin_game(group_id, folder_no, None, live=live)
+            if self._record:
+                self._record("live", "")
             return "live_start", {
                 "folder_title": theme.title, "surface": puzzle.surface,
                 "world_rules": f"（世界观备注：{theme.world_rules}）" if theme.world_rules else "",
@@ -170,6 +174,8 @@ class LiveGames:
                 "真随机开汤失败 group=%s stage=%s attempt=%d reason=%s elapsed=%.1fs",
                 group_id, stage, attempt + 1, reason, time.monotonic() - started,
             )
+            if self._record and reason != "stale":
+                self._record("live", reason)
             return "live_failed", {"live_reason": reason}
         finally:
             if self._pending.get(group_id) is task:

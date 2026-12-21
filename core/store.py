@@ -19,7 +19,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .storage import atomic_write_json, load_json_or_quarantine, normalize_safe_path
+from .storage import (
+    atomic_write_json,
+    finish_write,
+    load_json_or_quarantine,
+    normalize_safe_path,
+)
 
 _BANK_FORMAT_VERSION = 1
 
@@ -86,9 +91,14 @@ def match_option_index(text: str, options: list[str]) -> int | None:
     cleaned = _OPTION_PREFIX_RE.sub("", raw).strip(_OPTION_STRIP_CHARS)
     if not cleaned:
         return None
-    if cleaned.isdigit():
-        index = int(cleaned) - 1
+    if cleaned.isdecimal():
+        try:
+            index = int(cleaned) - 1
+        except ValueError:
+            return None
         return index if 0 <= index < len(options) else None
+    if len(cleaned) == 1 and ("Ａ" <= cleaned <= "Ｚ" or "ａ" <= cleaned <= "ｚ"):
+        cleaned = chr(ord(cleaned) - ord("Ａ") + ord("A"))
     if len(cleaned) == 1 and cleaned.isascii() and cleaned.isalpha():
         index = ord(cleaned.upper()) - ord("A")
         return index if 0 <= index < len(options) else None
@@ -136,6 +146,7 @@ class PuzzleBank:
         self._guidance_limit = guidance_limit
         self._clear_default_ratio = clear_default_ratio
         self._folders: list[Folder] = []
+        self._positions: dict[str, tuple[int, int]] = {}
         self._revision = uuid.uuid4().hex
         self._lock = asyncio.Lock()
 
@@ -182,6 +193,7 @@ class PuzzleBank:
             # 题目），而 groups.json 里的对局已经绑定了内存里那个 id。一旦宿主重启，
             # 磁盘上的题库没有 id ⇒ 全部对局被判失效（玩家看到"题目不存在"）。
             assigned = self._ensure_puzzle_ids()
+            self._reindex()
             if assigned:
                 await self._save()
                 note = (note + "；" if note else "") + f"已为 {assigned} 道题补发并写入稳定 id"
@@ -214,17 +226,20 @@ class PuzzleBank:
         if expected_revision is not None and expected_revision != self._revision:
             raise ValueError("题库已变更，请刷新题库并重新选择后再试")
 
+    def _reindex(self) -> None:
+        self._positions = {
+            puzzle.puzzle_id: (folder_no, puzzle_no)
+            for folder_no, folder in enumerate(self._folders, 1)
+            for puzzle_no, puzzle in enumerate(folder.puzzles, 1)
+        }
+
     async def _commit(self) -> None:
-        # 编号随内存数据变动，修订号不写入题库文件。
+        self._reindex()
         self._revision = uuid.uuid4().hex
         await self._save()
 
     async def _save(self) -> None:
-        payload = {
-            "version": _BANK_FORMAT_VERSION,
-            "folders": [folder.model_dump(mode="json") for folder in self._folders],
-        }
-        atomic_write_json(self._path, payload)
+        atomic_write_json(self._path, self.export())
 
     # ── 查询（动态编号）────────────────────────────────────────
 
@@ -285,25 +300,16 @@ class PuzzleBank:
             return None, "missing"
         return puzzle, ""
 
+    def folder_number(self, source: Folder | None) -> int:
+        return next((i for i, folder in enumerate(self._folders, 1) if folder is source), 0)
+
     def find_puzzle_by_id(self, puzzle_id: str) -> Puzzle | None:
-        """按稳定 id 全局查找题目（O(册×题)，题库规模下可忽略）。"""
-        if not puzzle_id:
-            return None
-        for folder in self._folders:
-            for puzzle in folder.puzzles:
-                if puzzle.puzzle_id == puzzle_id:
-                    return puzzle
-        return None
+        position = self.locate_puzzle(puzzle_id)
+        return self.get_puzzle(*position) if position else None
 
     def locate_puzzle(self, puzzle_id: str) -> tuple[int, int] | None:
-        """按 id 反查当前位置编号（1 起）；找不到返回 None。"""
-        if not puzzle_id:
-            return None
-        for folder_index, folder in enumerate(self._folders, start=1):
-            for puzzle_index, puzzle in enumerate(folder.puzzles, start=1):
-                if puzzle.puzzle_id == puzzle_id:
-                    return folder_index, puzzle_index
-        return None
+        """按稳定 id 反查当前册号和题号，均从 1 开始。"""
+        return self._positions.get(puzzle_id) if puzzle_id else None
 
     @staticmethod
     def new_puzzle_id() -> str:
@@ -385,6 +391,47 @@ class PuzzleBank:
 
     # ── CRUD（全部原子落盘）───────────────────────────────────
 
+    async def import_folders(self, items: list[Any]) -> int:
+        """整批校验，只在一次原子写入成功后发布新题册。"""
+        if not items:
+            raise ValueError("题库中没有题册，请检查 folders 列表")
+        async with self._lock:
+            folders = self._folders.copy()
+            total = 0
+            for no, item in enumerate(items, 1):
+                if not isinstance(item, dict):
+                    raise TypeError(f"第 {no} 册必须是 JSON 对象")
+                title = item.get("title")
+                if not isinstance(title, str) or not title.strip():
+                    raise ValueError(f"第 {no} 册的标题不能为空")
+                puzzles = item.get("puzzles", [])
+                if not isinstance(puzzles, list):
+                    raise TypeError(f"第 {no} 册的 puzzles 必须是列表")
+                folder = Folder(title=title.strip(), background=str(item.get("background") or ""),
+                                world_rules=str(item.get("world_rules") or ""))
+                for index, data in enumerate(puzzles, 1):
+                    if not isinstance(data, dict):
+                        raise TypeError(f"第 {no} 册第 {index} 题必须是 JSON 对象")
+                    try:
+                        puzzle = self._validate_puzzle_data({**data, "puzzle_id": self.new_puzzle_id()})
+                    except ValueError as exc:
+                        raise ValueError(f"第 {no} 册第 {index} 题：{exc}") from exc
+                    folder.puzzles.append(puzzle)
+                total += len(puzzles)
+                folders.append(folder)
+
+            def write() -> None:
+                payload = {"version": _BANK_FORMAT_VERSION, "folders": [f.model_dump(mode="json") for f in folders]}
+                atomic_write_json(self._path, payload)
+
+            def publish() -> None:
+                self._folders = folders
+                self._reindex()
+                self._revision = uuid.uuid4().hex
+
+            await finish_write(asyncio.get_running_loop().run_in_executor(None, write), publish)
+            return total
+
     async def add_folder(self, title: str, background: str = "", world_rules: str = "") -> int:
         if not title.strip():
             raise ValueError("文件夹标题不能为空")
@@ -448,8 +495,8 @@ class PuzzleBank:
     async def archive_live(self, source: Folder | None, puzzle: Puzzle) -> tuple[int, int]:
         """通关后按原册身份收录，原册已被删除时不能写到同编号的新册。"""
         async with self._lock:
-            folder_no = next((i for i, folder in enumerate(self._folders, 1) if folder is source), None)
-            if source is None or folder_no is None or not puzzle.puzzle_id:
+            folder_no = self.folder_number(source)
+            if source is None or not folder_no or not puzzle.puzzle_id:
                 raise ValueError("原题册或题目标识已失效")
             existing = self.locate_puzzle(puzzle.puzzle_id)
             if existing:
@@ -462,6 +509,7 @@ class PuzzleBank:
                 await self._commit()
             except (Exception, asyncio.CancelledError):
                 source.puzzles.pop()
+                self._reindex()
                 raise
             return folder_no, len(source.puzzles)
 

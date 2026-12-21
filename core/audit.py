@@ -20,7 +20,10 @@
 
 from __future__ import annotations
 
+import json
 import time
+from collections import deque
+from pathlib import Path
 from typing import Any
 
 from .constants import CHAT_LOG_FIELDS, JUDGE_LOG_FIELDS, LOG_FIELDS_UNION
@@ -40,6 +43,35 @@ _FIELDS_BY_EVENT: dict[str, set[str]] = {
     "ask": CHAT_LOG_FIELDS,
     "cmd": CHAT_LOG_FIELDS,
 }
+
+
+def read_log_tail(path: Path, kind: str, limit: int) -> dict[str, Any]:
+    """逐行统计当前日志，只保留最近匹配的记录。"""
+    records: deque[dict[str, Any]] = deque(maxlen=max(1, min(limit, 1000)))
+    total = skipped = 0
+    try:
+        with path.open("rb") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    skipped += 1
+                    continue
+                if not isinstance(record, dict):
+                    skipped += 1
+                    continue
+                event = record.get("event")
+                if kind == "judge" and event != "judge":
+                    continue
+                if kind == "chat" and event not in ("ask", "cmd"):
+                    continue
+                total += 1
+                records.append(record)
+    except FileNotFoundError:
+        pass  # 初次使用或刚轮转
+    return {"records": list(records), "total": total, "kind": kind, "skipped": skipped}
 
 
 def now_pair(now: float | None = None) -> tuple[float, str]:

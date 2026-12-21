@@ -15,13 +15,14 @@ from maibot_sdk import (
     CONFIG_RELOAD_SCOPE_SELF,
     Field,
     HookHandler,
+    HookResult,
     MaiBotPlugin,
     PluginConfigBase,
 )
 from maibot_sdk.components import Command
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder
 
-from .core.audit import InteractionLog, now_pair
+from .core.audit import InteractionLog, now_pair, read_log_tail
 from .core.catalog import (
     persona_display,
     persona_variable_labels,
@@ -47,6 +48,7 @@ from .core.errors import TemplateError
 from .core.live import LiveGames
 from .core.llm_pipeline import LlmPipeline
 from .core.prompts import PromptsLib
+from .core.reports import ProblemReports, ReportSection
 from .core.sigil import (
     COMMAND_ALIASES,
     COMMAND_SIGIL,
@@ -57,7 +59,7 @@ from .core.sigil import (
 from .core.state import GroupState, SessionStore
 from .core.storage import atomic_write_text
 from .core.store import Puzzle, PuzzleBank, correct_option_index, match_option_index
-from .core.takeover import TakeoverGate, command_word
+from .core.takeover import TakeoverGate, command_word, is_qq_event
 from .core.texts import PersonaTexts
 from .decision.client import SystemOneClient, validate_public_url
 from .decision.judge import JudgeService
@@ -94,11 +96,11 @@ class PluginSection(PluginConfigBase):
     )
     """是否启用插件。关闭后闸门与判定全部停用；一般保持 true。"""
     config_version: str = Field(
-        default="0.1.0",
+        default="0.2.0",
         description="配置版本（结构调整时递增）",
-        json_schema_extra={"label": "配置版本", "hint": "与插件版本联动，请勿手改（config_version）。"},
+        json_schema_extra={"label": "配置版本", "hint": "仅在配置结构变化时更新，请勿手改。"},
     )
-    """配置结构版本，与 manifest 声明联动。勿手改；升级插件后结构变化由插件方递增。"""
+    """配置结构版本。"""
 
 
 class DecisionSection(PluginConfigBase):
@@ -426,13 +428,13 @@ class GameSection(PluginConfigBase):
     """开启后会保存游戏指令（含局外指令）及普通局提问。关闭后停止采集，已有日志保留。"""
     max_concurrent_tasks: int = Field(
         default=32,
-        description="插件后台任务并发上限（生成 + 提示 + 判定），超限回复忙碌提示",
+        description="普通指令和 AI 生成分别使用此并发上限",
         json_schema_extra={
-            "label": "任务并发上限",
-            "hint": "后台任务并发上限，超限回忙碌提示（max_concurrent_tasks）。",
+            "label": "指令与生成并发上限",
+            "hint": "两类任务独立计数。设为 4 时，最多同时处理 4 条指令和 4 个生成任务。",
         },
     )
-    """插件后台任务总并发上限（生成/提示/判定）。超限回「忙碌」提示；一般保持默认。"""
+    """普通指令与 AI 生成各自的并发上限。"""
     max_concurrent_judgments: int = Field(
         default=16,
         ge=1,
@@ -505,6 +507,8 @@ class TurtleSoupConfig(PluginConfigBase):
     game: GameSection = Field(default_factory=GameSection)
     reply: ReplySection = Field(default_factory=ReplySection)
     persona: PersonaSection = Field(default_factory=PersonaSection)
+    report: ReportSection = Field(default_factory=ReportSection)
+    """连续失败时向 QQ 插件管理员私信报告。"""
 
 
 class _TaskOutcome:
@@ -564,11 +568,25 @@ class TurtleSoupPlugin(MaiBotPlugin):
         self._logs: dict[str, InteractionLog] = {}
         self._tasks_registry: dict[str, dict[str, Any]] = {}
         self._tasks: set[asyncio.Task] = set()
-        # Round 22：判定与生成分池计数（_tasks 仍是总量集合，供卸载统一取消）
+        self._command_tasks: set[asyncio.Task] = set()
         self._judge_tasks: set[asyncio.Task] = set()
         self._gen_tasks: set[asyncio.Task] = set()
         # 批 A #1：空闲巡检任务（on_load 起、on_unload 取消）
         self._patrol_task: asyncio.Task | None = None
+        self._reports: ProblemReports | None = None
+
+    def _record_result(self, source: str, kind: str = "") -> None:
+        if self._reports is not None and self.config.plugin.enabled:
+            self._reports.record(source, kind)
+
+    async def _configure_reports(self) -> None:
+        if self._reports is not None:
+            if self.config.plugin.enabled and self._reports.settings == self.config.report:
+                return
+            await self._reports.close()
+            self._reports = None
+        if self.config.plugin.enabled:
+            self._reports = ProblemReports(self.ctx, self.config.report)
 
     async def on_load(self) -> None:
         """装配：存储（热重载恢复）→ 文案 → 门户探测 → 指令路由 → 闸门。"""
@@ -607,12 +625,14 @@ class TurtleSoupPlugin(MaiBotPlugin):
             max_tokens=self.config.llm.max_tokens,
             rpc_timeout_ms=self.config.llm.rpc_timeout_ms,
         )
-        self._portal = QQPortal(self.ctx, logger=self.ctx.logger)
+        await self._configure_reports()
+        self._portal = QQPortal(self.ctx, logger=self.ctx.logger, record=self._record_result)
         await self._portal.probe_prefix()
         self._judge_service = self._build_judge_service()
         self._live = LiveGames(
             self._bank, self._sessions, self._pipeline, self._send_template_text, self.ctx.logger,
             enabled=self.config.game.true_random_enabled and self.config.plugin.enabled,
+            record=self._record_result,
         )
         self._router = CommandRouter(
             self._bank,
@@ -628,8 +648,9 @@ class TurtleSoupPlugin(MaiBotPlugin):
             self._texts,
             self._portal,
             cooldown_sec=self.config.game.user_cooldown_sec,
-            spawn=self._spawn,
-            spawn_judge=self._spawn_judge,  # Round 22：判定独立额度
+            spawn=self._spawn_command,
+            spawn_live=self._spawn,
+            spawn_judge=self._spawn_judge,
             resolve_stream=self._resolve_stream,
             expire_idle=self._expire_idle,
             judge=self._judge_turn,  # G3：真实判定回调
@@ -651,6 +672,9 @@ class TurtleSoupPlugin(MaiBotPlugin):
         )
 
     async def on_unload(self) -> None:
+        if self._reports is not None:
+            await self._reports.close()
+            self._reports = None
         if self._live:
             self._live.configure(False)
         if self._patrol_task is not None:
@@ -658,14 +682,14 @@ class TurtleSoupPlugin(MaiBotPlugin):
             with suppress(asyncio.CancelledError, Exception):
                 await self._patrol_task
             self._patrol_task = None
-        for task in list(self._tasks):
-            task.cancel()
-        self._tasks.clear()
-        # Round 22 评审 P2-01：先关掉状态存储的写闸门，再等任务收尾——
-        # 取消只终止 await，已经在 to_thread 里跑的写盘线程仍会继续；
-        # close() 让它们放弃写盘，避免旧快照覆盖新实例的 groups.json。
         if self._sessions is not None:
             self._sessions.close()
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks_registry.clear()
         if self._jev_client is not None:
             await self._jev_client.aclose()
             self._jev_client = None
@@ -760,6 +784,10 @@ class TurtleSoupPlugin(MaiBotPlugin):
             # 批 A #7：插件被管理员关闭 ⇒ hook 与 @Command 两条链路都不得接管群聊。
             # 这里返回「不拦截、无文本」，把消息完整交还 MaiBot 正常流程。
             return True, None, False
+        message = kwargs.get("message")
+        if not is_qq_event(kwargs) or (isinstance(message, dict) and not is_qq_event(message)):
+            return True, None, False
+        message_id = message.get("message_id") if isinstance(message, dict) else None
         text = str(kwargs.get("text") or "").strip()
         canonical = self._canonical_slash(text)
         if canonical is None:
@@ -772,9 +800,9 @@ class TurtleSoupPlugin(MaiBotPlugin):
         if self._router.parse(canonical) == ("start", "真随机"):
             # 与 Hook 共用后台入口，避免现场出题超过宿主命令的 RPC 时限。
             if not self._spawn(self._gate._run_command(
-                group_id, str(kwargs.get("user_id") or ""), None, canonical, stream_id=stream_id, received_at=received_at,
+                group_id, str(kwargs.get("user_id") or ""), message_id, canonical, stream_id=stream_id, received_at=received_at,
             )):
-                await self._send_template_text(group_id, None, "busy", {})
+                await self._send_template_text(group_id, message_id, "busy", {})
             return True, None, True
         state = None
         key, variables = "", dict[str, Any]()
@@ -803,7 +831,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
         try:
             text_out = self._texts.render(key, **variables)
             result = await self._portal.send_reply(
-                state.stream_id, text_out, None, group_id=group_id, mode=self.config.reply.reply_mode,
+                state.stream_id, text_out, message_id, group_id=group_id, mode=self.config.reply.reply_mode,
             )
             if result and result.get("ok"):
                 return True, None, True
@@ -818,6 +846,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
 
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         if scope == CONFIG_RELOAD_SCOPE_SELF:
+            await self._configure_reports()
             self._texts.set_persona(
                 self.config.persona.active_persona,
                 self.config.persona.bot_name,
@@ -923,11 +952,14 @@ class TurtleSoupPlugin(MaiBotPlugin):
                 else:
                     slot["result"] = outcome
                 slot["status"] = "done"
+                self._record_result("generate")
             except asyncio.CancelledError:
                 slot["status"] = "cancelled"
             except Exception as exc:  # noqa: BLE001 —— 任务边界：异常统一归档（P0 不外发玩家面）
                 slot["status"] = "error"
                 slot["error_kind"] = getattr(exc, "kind", "error")
+                if slot["error_kind"] not in ("empty_input", "unknown_field", "unsolvable"):
+                    self._record_result("generate", str(slot["error_kind"]))
                 # Round 6：错误详情只进管理页失败任务槽（error_message=我们的文案；
                 # error_log=底层原始片段 ≤2KB，SystemOneError.raw / 其它异常为空）。
                 # 绝不进 send_reply / ts_logs_get / 任何玩家可见面（回归锁死）。
@@ -938,6 +970,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
 
         runner_coro = _runner()
         if not self._spawn(runner_coro):
+            self._tasks_registry.pop(task_id, None)
             coro.close()
             runner_coro.close()
             return {"task_id": "", "status": "busy", "kind": kind}
@@ -1119,6 +1152,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
         return registered
 
     async def _persona_gen_task(self, persona_name: str, persona_desc: str, base_group: str) -> _TaskOutcome:
+        assert self._texts is not None and self._pipeline is not None
         group = base_group.strip() or self.config.persona.active_persona
         base = self._texts.builtin_group(group)
         drafts, meta = await self._pipeline.generate_persona_texts(
@@ -1570,11 +1604,30 @@ class TurtleSoupPlugin(MaiBotPlugin):
 
     @API("ts_api_check", version="1")
     async def ts_api_check(self) -> dict[str, Any]:
-        """配置自检（无网络调用、零计费）：URL 合法性 / key / model 完整性。"""
-        issues = self._api_issues(self.config.decision, self.config.llm)
-        if not issues and self.config.decision.provider == "jev" and self._jev_client is None:
+        """只核对已生效的本地配置和宿主任务名，不请求模型。"""
+        decision = self.config.decision
+        issues = self._api_issues(decision, self.config.llm)
+        if not issues and decision.provider == "jev" and self._jev_client is None:
             issues.append("Jev 客户端未就绪，请检查接口、密钥和代理设置。")
-        return {"ok": not issues, "issues": issues}
+        try:
+            tasks = await self.ctx.llm.get_available_models()
+        except Exception as exc:  # noqa: BLE001 — 宿主 RPC 异常不影响本地自检
+            self.ctx.logger.warning("读取宿主模型任务失败：%s", type(exc).__name__)
+            tasks = []
+        notice = ""
+        if tasks:
+            required = {self.config.llm.task_name.strip() or "utils": "文本生成"}
+            if decision.provider == "maibot_llm" or (decision.escalate_to_llm and decision.min_confidence > 0):
+                judge_task = self._judge_llm_params()[0].strip() or "utils"
+                required[judge_task] = "文本生成和判定" if judge_task in required else "判定"
+            for name, usage in required.items():
+                # Core 1.5 将旧的 emoji 任务转到 planner，即使指定模型也会先解析任务。
+                if ("planner" if name == "emoji" else name) not in tasks:
+                    issues.append(f"{usage}任务「{name}」不存在，请改用下方的可用任务名。")
+        else:
+            notice = "未能读取宿主任务列表，仅检查了本地配置。请确认宿主已配置文本模型。"
+        report = await self._reports.check() if self._reports else ""
+        return {"ok": not issues, "issues": issues, "tasks": tasks, "notice": notice, "report": report}
 
     @API("ts_groups", version="1")
     async def ts_groups(self) -> dict[str, Any]:
@@ -1608,27 +1661,12 @@ class TurtleSoupPlugin(MaiBotPlugin):
         过滤在服务端做：合并后同一文件里既有原话也有判定，必须能只取一类。
         读取仍只做 group_id 数字串校验 + 尾部截取，不存在"查看模型原文"的入口。
         """
-        from .core.constants import LOG_DIR
         if not group_id.isdigit():
             raise ValueError("group_id 必须为数字串")
         if kind not in ("all", "judge", "chat"):
             raise ValueError("kind 只能是 all / judge / chat")
         log_path = self.ctx.paths.data_dir / LOG_DIR / f"{group_id}.jsonl"
-        if not log_path.exists():
-            return {"records": [], "total": 0, "kind": kind}
-        # 同步读整文件会阻塞事件循环（5MB×3 轮转满时更明显）；这里只读一次，
-        # 规模可控（单群日志），但用 to_thread 让出事件循环给判定请求。
-        lines = await asyncio.to_thread(log_path.read_text, encoding="utf-8")
-        records = [json.loads(line) for line in lines.splitlines() if line.strip()]
-        if kind == "judge":
-            records = [r for r in records if r.get("event") == "judge"]
-        elif kind == "chat":
-            records = [r for r in records if r.get("event") in ("ask", "cmd")]
-        return {
-            "records": records[-max(1, min(limit, 1000)):],
-            "total": len(records),
-            "kind": kind,
-        }
+        return await asyncio.to_thread(read_log_tail, log_path, kind, limit)
 
     @API("ts_import", version="1")
     async def ts_import(self, content: str) -> dict[str, Any]:
@@ -1640,25 +1678,8 @@ class TurtleSoupPlugin(MaiBotPlugin):
         folders = parsed.get("folders")
         if not isinstance(folders, list):
             raise TypeError("导入内容必须是 {\"folders\": […]} 结构")
-        # 全量预检（零部分提交）
-        validated: list[tuple[str, str, str, list[Puzzle]]] = []
-        for index, folder in enumerate(folders):
-            if not isinstance(folder, dict):
-                raise TypeError(f"第 {index + 1} 个文件夹不是对象")
-            title = str(folder.get("title") or "").strip()
-            if not title:
-                raise ValueError(f"第 {index + 1} 个文件夹标题为空")
-            puzzles = folder.get("puzzles") or []
-            checked = [self._bank.validate_puzzle_data(dict(p)) for p in puzzles]
-            validated.append((title, str(folder.get("background") or ""),
-                              str(folder.get("world_rules") or ""), checked))
-        for title, background, world_rules, checked_puzzles in validated:
-            await self._bank.add_folder(title, background=background, world_rules=world_rules)
-            folder_no = self._bank.folder_count()
-            for p in checked_puzzles:
-                await self._bank.add_puzzle(folder_no, p.model_dump(mode="json"))
-        return {"imported_folders": len(validated),
-                "imported_puzzles": sum(len(p) for _, _, _, p in validated)}
+        total = await self._bank.import_folders(folders)
+        return {"imported_folders": len(folders), "imported_puzzles": total}
 
     @API("ts_export", version="1")
     async def ts_export(self) -> dict[str, Any]:
@@ -1678,6 +1699,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
         """构造主判定服务和可选的低置信升级通道。"""
         decision = self.config.decision
         provider_name = decision.provider
+        provider: DecisionProviderBase
         escalation: DecisionProviderBase | None = None
         self._jev_client = None
         if provider_name == "jev":
@@ -1907,6 +1929,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 —— 巡检边界：一轮失败不能停摆
+                self._record_result("patrol", "error")
                 with suppress(Exception):
                     self.ctx.logger.warning("空闲巡检失败（下一轮继续）: %s", exc)
 
@@ -1938,16 +1961,18 @@ class TurtleSoupPlugin(MaiBotPlugin):
         timeout_min = int(self.config.game.idle_timeout_min or 0)
         timeout_sec = timeout_min * 60.0
         now = time.time()
+        failure = ""
         for group_id in self._sessions.group_ids():
             state = self._sessions.peek(group_id)
             if state is None or not state.in_game:
                 continue
             try:
-                if await self._end_stale_game(group_id, state, timeout_sec, now):
-                    continue
+                await self._end_stale_game(group_id, state, timeout_sec, now)
             except Exception as exc:  # noqa: BLE001 —— 单群异常隔离
+                failure = "error"
                 with suppress(Exception):
                     self.ctx.logger.warning("巡检结束 %s 的对局失败: %s", group_id, exc)
+        self._record_result("patrol", failure)
 
     async def _end_stale_game(self, group_id: str, state: GroupState,
                               timeout_sec: float, now: float) -> bool:
@@ -2027,7 +2052,9 @@ class TurtleSoupPlugin(MaiBotPlugin):
                     "判定丢弃：题目已失效 group=%s reason=%s", group_id, invalid or "missing",
                 )
             return
-        folder = state.live.theme if state.live else self._bank.get_folder(state.folder_no)
+        position = self._bank.locate_puzzle(state.puzzle_id) if not state.live else None
+        current_folder, current_puzzle = position or (state.folder_no, state.puzzle_no)
+        folder = state.live.theme if state.live else self._bank.get_folder(current_folder)
         if folder is None:
             return
 
@@ -2049,6 +2076,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
         outcome = await self._judge_service.judge_turn(
             puzzle, folder, state, text, include_truth=include_truth,
         )
+        self._record_result("judge", outcome.error_kind)
 
         # 判定日志：白名单字段（output_len / error_kind），永不落模型原文
         # Round 25：加时间戳（ts 供程序比对，at 供人肉回看测试时间）
@@ -2083,12 +2111,15 @@ class TurtleSoupPlugin(MaiBotPlugin):
                 # 只靠体感永远分不清是哪一种，所以落成数字。
                 "elapsed_ms": outcome.elapsed_ms,
                 # 批 D：题目位置（便于把判定与题库对照）
-                "folder_no": state.folder_no,
-                "puzzle_no": state.puzzle_no,
+                "folder_no": current_folder,
+                "puzzle_no": current_puzzle,
             })
+            self._record_result("log")
         except ValueError:
+            self._record_result("log", "schema")
             self.ctx.logger.warning("判定日志字段越界（P0 闸门拦截），已丢弃")
         except Exception as exc:  # noqa: BLE001 —— 日志是旁路，绝不能拖垮判定
+            self._record_result("log", "error")
             # Round 32 修复（SEC-013）：旧实现只捕 ValueError，于是磁盘满 /
             # 日志目录只读 / 文件被占用时 OSError 会冒出去，跳过下面的
             # commit_judgment——玩家没表情、进度与 ask_count 全丢，冷却却已消耗。
@@ -2127,13 +2158,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
             )
 
         # 表情回应：主反应 → 失败重试一次 → 戳一戳 → react_failed 模板
-        emoji_id = self.config.game.reaction_emoji_ids.get(outcome.reaction)
-        reacted = False
-        if emoji_id is not None:
-            for _ in range(2):  # 降级链第一环：重试一次
-                if (await self._portal.react(message_id, emoji_id))["ok"]:
-                    reacted = True
-                    break
+        reacted = await self._react_answer(message_id, outcome.reaction)
         # 星级叠加（G3-6 结论：tie 到 reacted——主表情通道全失败时贴星大概率同样
         # 失败，且孤立 ⭐ 没有判定语义；react_failed 文本已承载兜底语义，不再贴星）
         if reacted and outcome.star and self.config.reply.star_overlay == "overlay":
@@ -2153,6 +2178,16 @@ class TurtleSoupPlugin(MaiBotPlugin):
                     },
                 )
         # 活动时间以玩家提问为准，判定完成不续期。
+
+    async def _react_answer(self, message_id: Any, reaction: str) -> bool:
+        emoji_id = self.config.game.reaction_emoji_ids.get(reaction)
+        if emoji_id is not None:
+            for _ in range(2):
+                if (await self._portal.react(message_id, emoji_id))["ok"]:
+                    self._record_result("reaction")
+                    return True
+        self._record_result("reaction", "failed")
+        return False
 
     async def _resolve_choice_pick(
         self, group_id: str, message_id: Any, puzzle: Puzzle, picked: int,
@@ -2183,14 +2218,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
                 {"answer": puzzle.answer_text, "clues": clues},
             )
             return
-        emoji_id = self.config.game.reaction_emoji_ids.get("down")
-        reacted = False
-        if emoji_id is not None:
-            for _ in range(2):  # 与是非判定同一条降级链：重试一次
-                if (await self._portal.react(message_id, emoji_id))["ok"]:
-                    reacted = True
-                    break
-        if not reacted:
+        if not await self._react_answer(message_id, "down"):
             await self._send_template_text(
                 group_id, message_id, "react_failed",
                 {
@@ -2239,25 +2267,19 @@ class TurtleSoupPlugin(MaiBotPlugin):
             self.ctx.logger.info("超时揭晓已发送 group=%s route=%s", group_id, result.get("route", "unknown"))
 
     def _spawn(self, coro) -> bool:
-        """后台任务投递：引用持有（防 GC）+ 并发上限。False=已满。
+        return self._submit(coro, self._gen_tasks, self.config.game.max_concurrent_tasks)
 
-        判定走独立的 `_spawn_judge`（分池计数）：题库生成是长跑 LLM 调用，
-        若与判定共用同一个额度，一批生成任务就能把玩家提问挤成「忙碌」。
-        """
-        limit = max(1, int(self.config.game.max_concurrent_tasks))
-        if len(self._gen_tasks) >= limit:
-            coro.close()
-            return False
-        self._track(coro, self._gen_tasks)
-        return True
+    def _spawn_command(self, coro) -> bool:
+        return self._submit(coro, self._command_tasks, self.config.game.max_concurrent_tasks)
 
     def _spawn_judge(self, coro) -> bool:
-        """判定任务投递：独立额度（max_concurrent_judgments），不被生成任务挤占。"""
-        limit = max(1, int(self.config.game.max_concurrent_judgments))
-        if len(self._judge_tasks) >= limit:
+        return self._submit(coro, self._judge_tasks, self.config.game.max_concurrent_judgments)
+
+    def _submit(self, coro, pool: set[asyncio.Task], limit: int) -> bool:
+        if len(pool) >= max(1, limit):
             coro.close()
             return False
-        self._track(coro, self._judge_tasks)
+        self._track(coro, pool)
         return True
 
     def _track(self, coro, pool: set[asyncio.Task]) -> None:
@@ -2279,6 +2301,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
         if task.cancelled():
             return
         exc = task.exception()
+        self._record_result("task", "error" if exc else "")
         if exc is None:
             return
         with suppress(Exception):  # 日志失败绝不影响主流程
@@ -2307,7 +2330,7 @@ class TurtleSoupPlugin(MaiBotPlugin):
         timeout_ms=2000,
         error_policy=ErrorPolicy.SKIP,
     )
-    async def ts_gate(self, message=None, **kwargs):
+    async def ts_gate(self, message: Any = None, **kwargs: Any) -> HookResult:
         # 批 A #7：`[plugin].enabled` 此前是个**假开关**——配置项与 UI 描述都写着
         # 「关闭后闸门与判定全部停用」，但全仓没有任何代码读它，管理员关掉后
         # 插件照常接管群聊。这里放在 hook 最前面（O(1) 属性读，不违反热路径纪律）。

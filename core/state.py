@@ -24,7 +24,12 @@ from weakref import ReferenceType, ref
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
-from .storage import atomic_write_json, load_json_or_quarantine, normalize_safe_path
+from .storage import (
+    atomic_write_json,
+    finish_write,
+    load_json_or_quarantine,
+    normalize_safe_path,
+)
 from .store import Folder, Puzzle, PuzzleBank
 
 _GROUPS_FORMAT_VERSION = 1
@@ -71,6 +76,14 @@ class GroupState(BaseModel):
 
     def matches_selection(self, folder: Folder) -> bool:
         return self._selection is None or self._selection() is folder
+
+    def selected_folder_no(self, bank: PuzzleBank) -> int:
+        if self.in_game and self.puzzle_id and not self._live:
+            position = bank.locate_puzzle(self.puzzle_id)
+            return position[0] if position else 0
+        if self._selection is not None:
+            return bank.folder_number(self._selection())
+        return self.folder_no or 0
 
     @property
     def live(self) -> LiveRound | None:
@@ -178,19 +191,16 @@ class SessionStore:
                 payload = self._snapshot()
                 # 序列化 + fsync + 回读校验全部在事件循环之外（实测 2.4–2.8 ms/次，
                 # 原来直接阻塞事件循环，多群并发时会把判定请求的收发一起拖慢）。
-                await asyncio.to_thread(self._write_if_current, target, payload)
-                self._persisted_version = max(self._persisted_version, target)
+                writer = asyncio.get_running_loop().run_in_executor(None, self._write_if_current, target, payload)
+                if await finish_write(writer):
+                    self._persisted_version = target
 
-    def _write_if_current(self, target_version: int, payload: dict[str, Any]) -> None:
-        """线程内实际写盘（可被取消后的孤儿线程调用）。
-
-        双重闸门：① 实例已关闭 → 放弃；② 内存版本已前进到比本快照更新
-        （说明期间又有变更，让别人写最新那份）→ 放弃本次旧快照。
-        两者都在**写线程**内判断，因此不受事件循环取消影响。
-        """
+    def _write_if_current(self, target_version: int, payload: dict[str, Any]) -> bool:
+        """过期快照交给提交循环合并重试，只有实际写入后才能确认版本。"""
         if self._closed or target_version < self._version:
-            return
+            return False
         atomic_write_json(self._path, payload)
+        return True
 
     def _rebuild_index(self) -> None:
         self._stream_index = {

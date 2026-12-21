@@ -12,8 +12,9 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .constants import LOG_KEEP_ROTATIONS, LOG_ROTATE_BYTES
 
@@ -33,6 +34,25 @@ def normalize_safe_path(path: Path | str) -> Path:
 
 
 # ── 原子写 ───────────────────────────────────────────────────────
+
+
+_T = TypeVar("_T")
+
+
+async def finish_write(writer: asyncio.Future[_T], publish: Callable[[], None] | None = None) -> _T:
+    """Runner 重载会取消全部插件任务。写线程完成并同步内存后，才允许调用者释放写锁。"""
+    cancelled = False
+    while not writer.done():
+        try:
+            await asyncio.shield(writer)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = writer.result()
+    if publish is not None:
+        publish()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 def atomic_write_bytes(path: Path | str, data: bytes) -> None:

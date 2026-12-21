@@ -136,7 +136,7 @@ class CommandRouter:
         template, variables = await handlers[key](group_id, state, arg)
         if key in ("hint", "guidance", "current", "progress") and started_at is not None:
             await self._sessions.touch(group_id, now=received_at, epoch_started_at=started_at)
-        selected_list = template == "puzzles_list" and variables.get("folder_no") == state.folder_no
+        selected_list = template == "puzzles_list" and variables.get("folder_no") == state.selected_folder_no(self._bank)
         if (template in ("help", "folders_selected") or selected_list) and self._live and self._live.enabled:
             variables["live_enabled"] = True
         return template, variables
@@ -222,7 +222,7 @@ class CommandRouter:
                 raise TemplateError("folder_missing", no=_shorten_arg(arg)) from exc
             folder = self._bank.get_folder(folder_no)
         else:
-            folder_no = state.folder_no or 0
+            folder_no = state.selected_folder_no(self._bank)
             folder = self._bank.get_folder(folder_no)
         if folder is None or folder_no <= 0:
             if arg:
@@ -240,7 +240,7 @@ class CommandRouter:
         folder_no: int
         puzzle_no: int
         if arg:
-            match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", arg)
+            match = re.fullmatch(r"(\d+)\s*[-－—–]\s*(\d+)", arg)
             if match is None:
                 raise TemplateError("folder_missing", no=_shorten_arg(arg))
             # Round 32（M8）：Python 3.11+ 对超长整数字符串直接抛 ValueError
@@ -250,7 +250,7 @@ class CommandRouter:
             except ValueError as exc:
                 raise TemplateError("folder_missing", no=_shorten_arg(arg)) from exc
         else:
-            folder_no = state.folder_no or 0
+            folder_no = state.selected_folder_no(self._bank)
             folder = self._bank.get_folder(folder_no) if folder_no > 0 else None
             if folder is None:
                 raise TemplateError("folder_not_selected")

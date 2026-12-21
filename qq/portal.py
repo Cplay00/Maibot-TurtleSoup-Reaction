@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from ..core.constants import SEG_REPLY, SEG_TEXT
@@ -55,7 +56,7 @@ def valid_reply_target(message_id: Any) -> bool:
         return True  # 非数字非空 ID（个别平台形态）交给出站链，失败走降级
 
 
-def classify_error(exc: Exception) -> str:
+def classify_error(exc: BaseException | str) -> str:
     message = str(exc)
     if DELIVERY_UNCONFIRMED_MARK in message:
         return "delivery_unconfirmed"
@@ -67,8 +68,10 @@ def classify_error(exc: Exception) -> str:
 class QQPortal:
     """对 Host 发送能力与适配器公开 API 的薄封装；无玩家可见文案。"""
 
-    def __init__(self, ctx, *, logger: logging.Logger | None = None) -> None:
+    def __init__(self, ctx, *, logger: logging.Logger | None = None,
+                 record: Callable[[str, str], None] | None = None) -> None:
         self._ctx = ctx
+        self._record = record
         self._log = logger or logging.getLogger(__name__)
         self._prefix = DEFAULT_PREFIX
 
@@ -95,28 +98,27 @@ class QQPortal:
 
     async def react(self, message_id: Any, emoji_id: int, *, set: bool = True) -> dict[str, Any]:
         """给消息贴/取消表情回应。返回 {ok, error_kind}；失败不吞（error_kind 归类）。"""
-        try:
-            await self._ctx.api.call(
-                self._prefix + "message.set_msg_emoji_like",
-                message_id=message_id,
-                emoji_id=emoji_id,
-                set=set,
-            )
-            return {"ok": True, "error_kind": ""}
-        except Exception as exc:  # noqa: BLE001 —— 反应边界：异常归类进 error_kind 返回
-            return {"ok": False, "error_kind": classify_error(exc)}
+        return await self._message_action(_PROBE_API, message_id=message_id, emoji_id=emoji_id, set=set)
 
     async def poke(self, *, group_id: Any, user_id: Any) -> dict[str, Any]:
         """群聊拍一拍（贴表情降级链第二环）。返回 {ok, error_kind}。"""
+        return await self._message_action("message.send_poke", user_id=user_id, group_id=group_id)
+
+    async def _message_action(self, name: str, **params: Any) -> dict[str, Any]:
         try:
-            await self._ctx.api.call(
-                self._prefix + "message.send_poke",
-                user_id=user_id,
-                group_id=group_id,
-            )
-            return {"ok": True, "error_kind": ""}
-        except Exception as exc:  # noqa: BLE001 —— 戳一戳边界：同上归类返回
+            receipt = await self._ctx.api.call(self._prefix + name, **params)
+        except Exception as exc:  # noqa: BLE001 — 跨 Runner 异常统一转为降级信号
             return {"ok": False, "error_kind": classify_error(exc)}
+        # SDK 解包成功的 result，但会原样返回不含 result 的宿主失败回执。
+        if receipt is False:
+            return {"ok": False, "error_kind": "error"}
+        if isinstance(receipt, dict) and (
+            receipt.get("success") is False or receipt.get("status") == "failed"
+            or receipt.get("retcode", 0) not in (0, "0")
+        ):
+            error = receipt.get("error") or receipt.get("wording") or receipt.get("message") or ""
+            return {"ok": False, "error_kind": classify_error(str(error))}
+        return {"ok": True, "error_kind": ""}
 
     # ── 引用回复（A→C→纯文本；B 路线已删除，见模块 docstring）──────
 
@@ -134,6 +136,12 @@ class QQPortal:
         A: ctx.send.hybrid([reply 段, text 段]) —— reply.data=dict、text.data=str
         C: action.call_data("send_group_msg", params=…) —— 适配器 @API 命名空间
         """
+        result = await self._send_reply(stream_id, text, reply_to, group_id, mode)
+        if self._record:
+            self._record("send", "" if result["ok"] else "send_failed")
+        return result
+
+    async def _send_reply(self, stream_id: str, text: str, reply_to: Any, group_id: Any, mode: str) -> dict[str, Any]:
         can_reply = valid_reply_target(reply_to)
         routes: tuple[str, ...] = ("C", "text") if mode == "force_c" else ("A", "C", "text")
         if not can_reply:

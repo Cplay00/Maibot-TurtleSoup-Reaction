@@ -16,6 +16,7 @@ Hook 装饰器在 plugin.py 上（组件收集基于实例方法），本模块�
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine
@@ -23,6 +24,8 @@ from dataclasses import dataclass
 from inspect import CORO_CLOSED, getcoroutinestate
 from typing import Any
 from weakref import WeakKeyDictionary
+
+from maibot_sdk import HookResult
 
 from .commands import CommandRouter, TemplateError
 from .constants import COMMAND_PATTERN
@@ -36,6 +39,11 @@ _RoundKey = tuple[str, str, float | None]
 class _QuestionQuota:
     game: _RoundKey
     admitted: int
+
+
+def is_qq_event(event: dict[str, Any]) -> bool:
+    platform = str(event.get("platform") or "").strip().lower()
+    return platform in ("", "qq")
 
 
 def command_word(text: str) -> str:
@@ -73,6 +81,7 @@ class TakeoverGate:
         expire_idle: Callable[[str, float], Awaitable[bool]] | None = None,
         judge: Callable[..., Awaitable[None]] | None = None,
         spawn_judge: Callable[[Any], bool] | None = None,
+        spawn_live: Callable[[Any], bool] | None = None,
         sample: Callable[..., Awaitable[None]] | None = None,
         takeover_mode: str = "full",
         reply_mode: str = "auto",
@@ -86,6 +95,7 @@ class TakeoverGate:
         self._cooldown_sec = cooldown_sec
         self._spawn = spawn
         self._spawn_judge = spawn_judge or spawn
+        self._spawn_live = spawn_live
         self._resolve_stream = resolve_stream
         self._expire_idle = expire_idle
         self._judge = judge
@@ -229,8 +239,8 @@ class TakeoverGate:
 
     # ── 分诊主流程（热路径：仅内存，无 IO）──────────────────────
 
-    async def triage(self, message: Any = None, **kwargs: Any) -> dict[str, str]:
-        if not isinstance(message, dict):
+    async def triage(self, message: Any = None, **kwargs: Any) -> HookResult:
+        if not isinstance(message, dict) or not is_qq_event(message):
             return {"action": "continue"}
         group_id = self.extract_group_id(message)
         if group_id is None:
@@ -265,7 +275,7 @@ class TakeoverGate:
                 remaining = self._cooldown_remaining(group_id, user_id)
                 if remaining > 0:
                     self._spawn_quiet(self._send_key(
-                        group_id, message_id, "cooldown_wait", {"seconds": round(remaining)}, stream_id=stream_id,
+                        group_id, message_id, "cooldown_wait", {"seconds": math.ceil(remaining)}, stream_id=stream_id,
                     ))
                     return {"action": "abort"}
                 job = self._run_judge(
@@ -311,11 +321,14 @@ class TakeoverGate:
             return {"action": "abort"}
         return {"action": "continue"}
 
-    def _dispatch_command(self, message: dict[str, Any], group_id: str, message_id: Any, text: str) -> dict[str, str]:
-        """指令执行投递：任意状态、无论是否 @bot 同权（任务满回忙碌模板）。"""
+    def _dispatch_command(self, message: dict[str, Any], group_id: str, message_id: Any, text: str) -> HookResult:
+        """现场出题使用生成额度，普通命令不必等模型返回。"""
         user_id = self.extract_user_id(message)
-        # 生成占满任务额度时，仍允许从独立的判定池取消出题。
-        spawn = self._spawn_judge if self._router.is_live_cancel(group_id, text) else self._spawn
+        spawn = self._spawn
+        if self._spawn_live and self._router.parse(text) == ("start", "真随机"):
+            spawn = self._spawn_live
+        elif self._router.is_live_cancel(group_id, text):
+            spawn = self._spawn_judge
         stream_id = str(message.get("session_id") or "").strip()
         spawn_ok = spawn(self._run_command(
             group_id, user_id, message_id, text, nickname=self.extract_nickname(message),

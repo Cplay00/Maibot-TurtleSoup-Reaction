@@ -1324,15 +1324,21 @@ async function pollFieldTask(taskId, into) {
 
 // ── 导入 / 导出（卡片⑥）──
 $("btnImport").onclick = async () => {
+  const btn = $("btnImport"), box = $("importBox");
+  const original = box.value;
+  if (!original.trim()) { flash("请先粘贴题库 JSON。", true); box.focus(); return; }
+  btn.disabled = true;
   try {
-    const content = JSON.stringify(JSON.parse($("importBox").value));
+    const content = JSON.stringify(JSON.parse(original.trim()));
     if (content.length > 65536) { flash("题库过大，请按题册拆成多份，每份最多 65,536 个字符。", true); return; }
     const r = await callApi("ts_import", { content });
+    if (box.value === original) box.value = "";
     flash(`已导入 ${r.imported_folders} 册 / ${r.imported_puzzles} 题`);
     await refreshBank();
     await refreshOverview();
-  }
-  catch (e) { flash("导入失败：" + friendlyError(e), true); }
+  } catch (e) {
+    flash(e instanceof SyntaxError ? "题库 JSON 格式有误，请检查引号、逗号和括号。" : "导入失败：" + friendlyError(e), true);
+  } finally { btn.disabled = false; }
 };
 $("btnExport").onclick = async () => {
   // 沙箱无 allow-downloads：导出 = 文本框展示 + 自动全选 + 剪贴板（失败不报错）。
@@ -2186,8 +2192,18 @@ $("btnApiSave").onclick = async () => {
   } catch (e) { flash(friendlyError(e), true); }
 };
 $("btnApiCheck").onclick = async () => {
-  try { const r = await callApi("ts_api_check"); $("apiCheckOut").textContent = r.ok ? "✅ 配置自检通过" : "⚠️ 问题：\n" + r.issues.join("\n"); }
-  catch (e) { flash(friendlyError(e), true); }
+  const btn = $("btnApiCheck"), out = $("apiCheckOut");
+  btn.disabled = true;
+  out.textContent = "正在核对已生效的配置和宿主任务…";
+  try {
+    const r = await callApi("ts_api_check");
+    const lines = r.ok ? ["✅ 配置自检通过"] : ["⚠️ 请检查以下设置", ...r.issues];
+    if (r.tasks?.length) lines.push("可用任务名　" + r.tasks.join("、"));
+    if (r.notice) lines.push(r.notice);
+    if (r.report) lines.push(r.report);
+    out.textContent = lines.join("\n");
+  } catch (e) { out.textContent = friendlyError(e); }
+  finally { btn.disabled = false; }
 };
 
 // ── 状态与日志 ──
@@ -2260,9 +2276,8 @@ $("btnLogs").onclick = async () => {
       limit: Number($("logLimit").value) || 100,
     });
     const records = r.records || [];
-    $("logOut").textContent = records.length
-      ? records.map(formatLogRecord).join("\n")
-      : "（无记录）";
+    const summary = `最近 ${records.length} 条，共 ${r.total} 条` + (r.skipped ? `，已跳过 ${r.skipped} 条损坏记录` : "");
+    $("logOut").textContent = [summary, ...records.map(formatLogRecord)].join("\n");
   } catch (e) { flash(friendlyError(e), true); }
 };
 
