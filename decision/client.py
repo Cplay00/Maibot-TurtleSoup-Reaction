@@ -17,7 +17,7 @@ import ipaddress
 import json
 import socket
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -129,10 +129,18 @@ class SystemOneClient:
         self._model = model
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         try:
+            proxy = httpx.URL(proxy_url) if proxy_url else None
+            if proxy is not None and (
+                not proxy.host
+                or any(c.isspace() for c in unquote(proxy.host))
+                or (proxy.port is not None and not 1 <= proxy.port <= 65535)
+            ):
+                raise ValueError("代理地址无效")
+            # 显式传输层只使用 Jev 配置的代理，直连时不继承系统代理，保留环境证书设置。
             self._client = httpx.AsyncClient(
                 timeout=max(1.0, timeout_ms / 1000),
                 headers=headers,
-                proxy=proxy_url or None,
+                transport=httpx.AsyncHTTPTransport(proxy=proxy),
             )
         except (httpx.InvalidURL, ValueError, ImportError, TypeError, RuntimeError, OSError):
             raise ValueError("Jev 密钥或代理配置无效，请检查代理依赖。") from None

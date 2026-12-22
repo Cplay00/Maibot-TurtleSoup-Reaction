@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "com.turtlesoup.reaction",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "name": "海龟汤 Reaction",
   "description": "在 QQ 群主持海龟汤：群友 @ 机器人提问，机器人在原消息上贴表情答复，并自动追踪线索和通关进度，不刷屏也不剧透。自带 WebUI 后台，支持多群独立对局、题库与主持人设管理、AI 辅助制题及真随机现场出题；开箱可用 MaiBot 宿主模型，也可接入系统一决策模型（Jev）来加快判定响应、减少误判。",
   "author": {
